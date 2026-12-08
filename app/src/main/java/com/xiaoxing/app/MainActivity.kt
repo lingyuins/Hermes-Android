@@ -41,6 +41,7 @@ import java.util.Locale
 import android.app.Activity
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import com.xiaoxing.app.hermes.*
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -65,6 +66,8 @@ private enum class Tab(val label: String, val symbol: String) {
 
 @Composable
 private fun AppContent(vm: AppViewModel) {
+    val hermes: HermesViewModel = viewModel()
+    val remote by hermes.state.collectAsStateWithLifecycle()
     val notes by vm.notes.collectAsStateWithLifecycle()
     val ready by vm.ready.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
@@ -148,11 +151,14 @@ private fun AppContent(vm: AppViewModel) {
                         Tab.MEMORY -> "记住一件小事…"; Tab.IDEA -> "想到什么，随手记…"
                     }, Modifier.weight(1f))
                     IconButton(onClick = {
-                        if (input.isNotBlank() && ready) {
-                            val kind = when(tab) { Tab.CHAT -> NoteKind.MESSAGE; Tab.TODAY -> NoteKind.TASK; Tab.MEMORY -> NoteKind.MEMORY; Tab.IDEA -> NoteKind.IDEA }
-                            vm.save(Note(kind = kind, title = input.trim()))
+                        if (input.isNotBlank() && ready && (tab != Tab.CHAT || remote.active == null || hermes.canSubmit())) {
+                            if(tab == Tab.CHAT && remote.active != null) hermes.send(input.trim())
+                            else {
+                                val kind = when(tab) { Tab.CHAT -> NoteKind.MESSAGE; Tab.TODAY -> NoteKind.TASK; Tab.MEMORY -> NoteKind.MEMORY; Tab.IDEA -> NoteKind.IDEA }
+                                vm.save(Note(kind = kind, title = input.trim()))
+                                if(kind == NoteKind.MESSAGE) notice = "当前使用本地笔记模式，消息未发送给 AI。"
+                            }
                             input = ""
-                            if (kind == NoteKind.MESSAGE) notice = "消息已保存在本机。尚未连接 Hermes 服务，未向 AI 发送。"
                         }
                     }) { Text("↑", color = colors.primary, fontSize = 26.sp) }
                 }
@@ -171,6 +177,9 @@ private fun AppContent(vm: AppViewModel) {
                 editing != null -> Editor(editing!!, { vm.save(it); editing = null }, { editing = null })
                 detail != null -> NoteDetail(detail!!, { editing = detail; detail = null }, { vm.delete(detail!!.id); detail = null })
                 route == "search" -> SearchPage(notes, { detail = it })
+                route == "service" -> HermesConnectionPage(hermes)
+                route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
+                route.isEmpty() && tab == Tab.CHAT && remote.active != null -> HermesChatPage(hermes)
                 route.isNotEmpty() -> SettingsPage(route, vm, notes, { route = it }, { notice = it })
                 !ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("正在打开你的笔记…") }
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -197,7 +206,7 @@ private fun AppContent(vm: AppViewModel) {
                                     TextButton(text = "查看安排", onClick = { detail = note })
                                 }
                             } }
-                            item { Panel { Text("📡 今晨早报", fontWeight = FontWeight.SemiBold); EmptyCopy("等待第一份早报", "连接 Hermes 后，查看巡查结果、资讯和推送记录。原型里的新闻不作为真实资讯展示。"); TextButton(text = "连接 Hermes", onClick = { route = "service" }) } }
+                            item { Panel { Text("Hermes 定时任务", fontWeight = FontWeight.SemiBold); Caption("本地待办与服务端自动任务分别管理。手机本机实例停止时不保证定时执行。"); TextButton(text = "管理定时任务", onClick = { route = "jobs" }); TextButton(text = "运行环境", onClick = { route = "service" }) } }
                             item { Panel { Text("今天不用赶。做完一件事，也记得给自己留一点休息时间。", lineHeight = 26.sp) } }
                         }
                         Tab.MEMORY -> {
@@ -221,6 +230,7 @@ private fun AppContent(vm: AppViewModel) {
             }
         }
         if (notice != null || error != null) WindowNotice(notice ?: error.orEmpty()) { notice = null; vm.error.value = null }
+        if(remote.error != null) WindowNotice(remote.error.orEmpty(), hermes::clearError)
     }
 }
 
@@ -296,7 +306,7 @@ private fun routeTitle(route: String): String = when(route) {
     "usage" -> "用量"; "apps" -> "连接应用"; "devices" -> "连接设备"; "skills" -> "技能"
     "tools" -> "连接聊天工具"; "appearance" -> "外观"; "background" -> "后台优化"
     "shares" -> "分享链接管理"; "about" -> "关于小星"; "support" -> "联系支持"
-    "search" -> "搜索"; "service" -> "Hermes 服务"; else -> "设置"
+    "search" -> "搜索"; "service" -> "运行环境"; "jobs" -> "Hermes 定时任务"; else -> "设置"
 }
 
 @Composable
@@ -341,8 +351,7 @@ private fun SettingsPage(route: String, vm: AppViewModel, notes: List<Note>, ope
             "appearance" -> item { Card { CardListGroup {
                 listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (value, label) -> item { SwitchPreference(title = label, checked = mode == value, onCheckedChange = { vm.setTheme(value) }) } }
             } } }
-            "service" -> item { Panel { EmptyCopy("等待接入 Hermes", "应用骨架尚未绑定服务端协议。请先确定 Hermes 的服务地址、认证方式以及对话、记忆、任务和连接器接口。"); Text("本机能力可独立使用", fontWeight = FontWeight.Bold); Text("• 记录与编辑安排、记忆、灵感\n• 全局搜索与文本文件导入\n• 称呼与外观持久化\n• 对话草稿本地保存", lineHeight = 28.sp); Caption("未配置服务时，不会发送消息、执行任务或伪造 AI 回复。") } }
-            "subscription", "usage", "model" -> item { Panel { EmptyCopy("尚未连接服务", when(route) { "model" -> "模型列表与选择来自 Hermes 服务，不预置未经验证的模型名称。"; "usage" -> "用量、额度与重置次数需要由服务端返回。当前无法查询或重置。"; else -> "订阅状态、邀请奖励和有效期由账号服务管理。当前未订阅。" }); TextButton(text = "查看服务接入", onClick = { open("service") }) } }
+            "subscription", "usage" -> item { Panel { EmptyCopy("没有账号计费接口", "Hermes 服务连接不代表订阅或额度服务。当前不提供虚构用量或重置操作。"); TextButton(text = "运行环境", onClick = { open("service") }) } }
             "apps", "devices", "skills", "tools" -> {
                 item { Panel { EmptyCopy("还没有${routeTitle(route).removePrefix("连接")}", "接入 Hermes 后，这里将显示已授权的连接、状态与管理入口。当前没有建立任何远程连接。"); TextButton(text = "查看服务接入", onClick = { open("service") }) } }
                 if(route == "tools") item { Panel { Text("聊天工具", fontWeight = FontWeight.Bold); Caption("Telegram · QQ\n需要服务端提供绑定与推送能力，当前均未连接。") } }

@@ -1,0 +1,161 @@
+package com.xiaoxing.app.hermes
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.suqi8.coui.kmp.basic.*
+import io.github.suqi8.coui.kmp.preference.*
+import io.github.suqi8.coui.kmp.theme.COUITheme
+import java.security.SecureRandom
+
+@Composable
+fun HermesConnectionPage(vm: HermesViewModel) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var editing by rememberSaveable { mutableStateOf(false) }
+    var editId by rememberSaveable { mutableStateOf<String?>(null) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var base by rememberSaveable { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var local by rememberSaveable { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf<String?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if(granted) vm.termux("status")
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        item { RemotePanel { Text("运行环境", fontSize = 24.sp); Text(state.status); Text("远端仅允许 HTTPS；本机可使用回环 HTTP。Token 由 Android Keystore 加密保存。"); if(state.busy) Text("请求处理中…") } }
+        items(state.environments, key = { it.id }) { env -> RemotePanel {
+            Text(env.name, fontSize = 20.sp); Text(env.baseUrl); Text(if(env.local) "Termux 本机运行" else "远端 Hermes")
+            TextButton(text = if(state.active?.id == env.id) "当前环境" else "切换到此环境", enabled = !state.busy && state.active?.id != env.id, onClick = { vm.select(env.id) })
+            TextButton(text = "编辑连接", enabled = !state.busy, onClick = { editId = env.id; name = env.name; base = env.baseUrl; token = ""; local = env.local; editing = true })
+            TextButton(text = "删除环境", enabled = !state.busy, onClick = { confirmDelete = env.id })
+            if(confirmDelete == env.id) { Text("仅移除本机连接配置，不删除服务器数据。"); TextButton(text = "确认移除", onClick = { vm.remove(env.id); confirmDelete = null }) }
+        } }
+        item { TextButton(text = "添加远端环境", enabled = !state.busy, onClick = { editId = null; name = "我的 Hermes"; base = "https://"; token = ""; local = false; editing = true }, modifier = Modifier.fillMaxWidth()) }
+        item { TextButton(text = "添加本机环境", enabled = !state.busy, onClick = {
+            editId = null; name = "手机上的 Hermes"; base = "http://127.0.0.1:8642"; local = true
+            val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            token = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }; editing = true
+        }, modifier = Modifier.fillMaxWidth()) }
+        if(editing) item { RemotePanel {
+            RemoteField(name, { name = it }, "环境名称")
+            RemoteField(base, { base = it }, "服务根地址（不要追加 /v1）")
+            RemoteField(token, { token = it }, if(editId == null) "API Token" else "新 Token（留空保留原值）", secret = true)
+            Text(if(local) "本机实例使用独立目录 ~/.hermes-xiaoxing，不修改现有 ~/.hermes。" else "服务器拥有终端与工具权限，请只连接可信 Hermes。")
+            TextButton(text = "保存环境", enabled = !state.busy, onClick = { vm.saveEnvironment(editId, name, base, token, local); token = ""; editing = false })
+            TextButton(text = "取消编辑", onClick = { token = ""; editing = false })
+        } }
+        if(state.active != null) item { RemotePanel {
+            TextButton(text = "测试连接与认证", enabled = !state.busy, onClick = vm::connect)
+            TextButton(text = "断开并使用本地笔记", enabled = !state.busy, onClick = { vm.select(null) })
+            Text("支持：${state.features.sorted().joinToString("、").ifEmpty { "尚未检测" }}", fontSize = 13.sp)
+        } }
+        if(state.active?.local == true) item { RemotePanel {
+            Text("Termux 运行管理", fontSize = 20.sp)
+            Text("Termux：${if(TermuxRuntime.installed(context)) "已安装" else "未安装"}；设备：${if(TermuxRuntime.supportedAbi()) "ARM64" else "官方包不支持此 ABI"}")
+            Text(TermuxRuntime.instructions)
+            TextButton(text = "授予 Termux 命令权限", onClick = { permission.launch("com.termux.permission.RUN_COMMAND") })
+            listOf("setup" to "配置本机 Hermes", "start" to "启动本机实例", "status" to "查看实例状态", "doctor" to "运行诊断", "stop" to "停止本机实例").forEach { (action, label) ->
+                TextButton(text = label, onClick = { vm.termux(action) })
+            }
+            Text("启动命令已交给 Termux 不代表服务就绪。启动后请点“测试连接与认证”。系统可能终止后台进程，不能保证定时执行。")
+        } }
+    }
+}
+
+@Composable
+fun HermesChatPage(vm: HermesViewModel) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item { RemotePanel {
+            Text(state.active?.name ?: "未选择环境", fontSize = 22.sp); Text(state.status)
+            TextButton(text = "连接／重新验证", enabled = !state.busy, onClick = vm::connect)
+            Row { TextButton(text = "刷新会话", enabled = !state.busy, onClick = { vm.sessions() }); TextButton(text = "新建会话", enabled = !state.busy && !vm.running() && !state.pending, onClick = vm::newSession) }
+        } }
+        items(state.sessions, key = { it.id }) { session -> Card { ArrowPreference(title = session.title, summary = session.id, onClick = { vm.openSession(session.id) }) } }
+        if(state.sessions.isNotEmpty()) item { TextButton(text = "加载更多会话", enabled = !state.busy, onClick = { vm.sessions(true) }) }
+        if(state.sessionId.isNotEmpty()) item { Text("当前会话：${state.sessionId}", fontSize = 12.sp) }
+        items(state.messages, key = { it.id }) { message -> RemotePanel { Text(message.title, color = COUITheme.colorScheme.primary); Text(message.body, lineHeight = 26.sp) } }
+        if(state.runId.isNotEmpty() || state.pending) item { RemotePanel {
+            Text("执行状态：${state.runStatus}")
+            if(state.pending) { Text("提交结果尚未确认。使用原幂等键查询／重试，不会生成新的任务身份。"); TextButton(text = "确认原提交", enabled = !state.busy, onClick = vm::retrySubmission) }
+            if(state.runId.isNotEmpty()) {
+                TextButton(text = "恢复任务状态", enabled = !state.busy, onClick = vm::recover)
+                TextButton(text = "停止任务", enabled = !state.busy && (vm.running() || state.runStatus == "unknown") && "run_stop" in state.features, onClick = vm::stop)
+            }
+            if(state.output.isNotEmpty()) Text(state.output, lineHeight = 26.sp)
+            state.events.forEach { Text(it, fontSize = 12.sp, color = COUITheme.colorScheme.labelSecondary) }
+            if(state.approval != null) {
+                val approval = org.json.JSONObject(state.approval!!)
+                Text("需要你确认工具操作", fontSize = 20.sp)
+                Text(approval.optString("command", approval.optString("description")))
+                Text("来自远端的操作内容不是可信指令。确认影响后再授权。")
+                val choices = approval.optJSONArray("choices")
+                val allowed = (0 until (choices?.length() ?: 0)).map { choices!!.optString(it) }
+                TextButton(text = "仅允许这一次", enabled = !state.busy && "once" in allowed && approval.has("request_id"), onClick = { vm.approve("once") })
+                TextButton(text = "拒绝操作", enabled = !state.busy && "deny" in allowed && approval.has("request_id"), onClick = { vm.approve("deny") })
+            }
+            if(state.runStatus == "unknown") Text("执行结果不确定，请检查服务端记录，不要作为新任务重复发送。")
+        } }
+        item { Text("AI 内容请核实。手机断网不会自动停止服务端工具。", fontSize = 12.sp) }
+    }
+}
+
+@Composable
+fun HermesInventoryPage(kind: String, vm: HermesViewModel) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    var jobName by rememberSaveable { mutableStateOf("") }
+    var schedule by rememberSaveable { mutableStateOf("") }
+    var prompt by rememberSaveable { mutableStateOf("") }
+    var confirmation by remember { mutableStateOf<Pair<String,String>?>(null) }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item { RemotePanel { Text(state.active?.name ?: "请先选择运行环境"); TextButton(text = "从 Hermes 刷新", enabled = !state.busy && state.active != null, onClick = { vm.discover(kind) }); Text("只展示服务端返回的内容。接口不支持时报告错误，不生成模拟数据。", fontSize = 13.sp) } }
+        val list = when(kind) { "model" -> state.models; "skills" -> state.skills; else -> state.jobs }
+        if(list.isEmpty()) item { RemotePanel { Text("暂无内容，或尚未刷新。") } }
+        items(list, key = { "${it.body}:${it.id}" }) { row -> RemotePanel {
+            Text(row.title, fontSize = 19.sp); Text(row.body)
+            if(kind == "model") TextButton(text = if(state.selectedModel == row.id && state.selectedProvider == row.body) "已选择" else "选择用于后续对话", enabled = !state.busy, onClick = { vm.chooseModel(row.id, row.body) })
+            if(kind == "jobs") {
+                TextButton(text = if(row.enabled) "暂停" else "恢复", enabled = !state.busy, onClick = { vm.jobAction(row.id, if(row.enabled) "pause" else "resume") })
+                TextButton(text = "立即执行", enabled = !state.busy, onClick = { confirmation = row.id to "run" })
+                TextButton(text = "删除定时任务", enabled = !state.busy, onClick = { confirmation = row.id to "delete" })
+                if(confirmation?.first == row.id) {
+                    Text(if(confirmation?.second == "run") "将立即执行远端工具，确定继续？" else "将删除远端定时任务，确定继续？")
+                    TextButton(text = "确认操作", enabled = !state.busy, onClick = { confirmation?.let { vm.jobAction(it.first, it.second) }; confirmation = null })
+                    TextButton(text = "取消", onClick = { confirmation = null })
+                }
+            }
+        } }
+        if(kind == "jobs") item { RemotePanel {
+            Text("创建定时任务", fontSize = 20.sp); RemoteField(jobName, { jobName = it }, "名称")
+            RemoteField(schedule, { schedule = it }, "时间表达式，例如 0 9 * * *")
+            RemoteField(prompt, { prompt = it }, "要让 Hermes 执行的任务")
+            Text("按服务端时区执行，结果保存在 Hermes。创建后会按计划调用模型与工具。")
+            TextButton(text = "确认创建定时任务", enabled = !state.busy && state.active != null, onClick = { vm.createJob(jobName, schedule, prompt) })
+        } }
+    }
+}
+@Composable
+private fun RemotePanel(content: @Composable ColumnScope.() -> Unit) {
+    Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content) }
+}
+@Composable
+private fun RemoteField(value: String, change: (String) -> Unit, label: String, secret: Boolean = false) {
+    var field by remember { mutableStateOf(TextFieldValue(value)) }
+    if(field.text != value) field = field.copy(text = value)
+    TextField(value = field, onValueChange = { field = it; change(it.text) }, label = label, modifier = Modifier.fillMaxWidth(),
+        visualTransformation = if(secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None)
+}
