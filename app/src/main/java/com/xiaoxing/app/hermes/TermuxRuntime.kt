@@ -88,31 +88,20 @@ object TermuxRuntime {
             termux-reload-settings
         • 在 Android 设置中授予小星「在 Termux 中运行命令」（com.termux.permission.RUN_COMMAND）权限。部分设备还需允许 Termux 悬浮窗或后台运行，否则前台终端会话可能无法自动打开。
 
-        官方安装（官方文档当前标注 Termux 包不能可靠运行，只有 canary，stable 尚未发布；小星不会自动安装或升级）
-            pkg install curl gnupg
-            mkdir -p "§PREFIX/etc/apt/keyrings"
-            curl -fsSL \
-              https://hermes-assets.nousresearch.com/releases/termux/canary/key.asc \
-              -o "§PREFIX/etc/apt/keyrings/hermes-agent.asc"
-            gpg --show-keys --with-fingerprint "§PREFIX/etc/apt/keyrings/hermes-agent.asc"
-            # 指纹必须为 C572 B5FD D1A2 9CCF A9A9 12B6 840B 0848 E139 156D；不一致就停止，不要关闭签名校验。
-            printf '%s\n' "deb [signed-by=§PREFIX/etc/apt/keyrings/hermes-agent.asc] https://hermes-assets.nousresearch.com/releases/termux/canary hermes-canary main" \
-              > "§PREFIX/etc/apt/sources.list.d/hermes-agent.list"
-            pkg update
-            pkg install hermes-agent
-
-        使用
-        1. 在环境设置里填写本机 API Token（至少 16 位可见 ASCII）。「启动」会把令牌经 RUN_COMMAND stdin 写入 ~/.hermes-xiaoxing/token（0600），不放进命令行参数，也不打印到终端。
-        2. 首次使用先点「配置」（setup）运行官方 hermes setup。配置写入专用目录 ~/.hermes-xiaoxing，不使用也不修改 ~/.hermes。
-        3. 「启动」把网关放到后台，API 仅监听 127.0.0.1:8642；日志在 ~/.hermes-xiaoxing/logs/gateway.log。应用会独立复查健康状态。startService 成功只表示请求已交给 Termux，不表示服务已就绪；前台终端会话能否自动打开还受系统后台启动限制。
-        4. 「停止」只结束带小星随机身份标记、且 HERMES_HOME 匹配的进程，不使用全局 pkill；端口被未知进程占用时只报告，不结束进程。
-        5. 本机配置固定共用 ~/.hermes-xiaoxing 与 127.0.0.1:8642；应用只应保留一个本机环境，避免多个环境争用同一目录和端口。
+        自动安装与启动
+        1. 保存本机环境后点「下载并启动」。未安装 Hermes 时自动从官方 Termux 签名仓库下载并安装，核对公钥指纹并由 APT 验证签名；失败立即停止。下载地址为 hermes-assets.nousresearch.com，不使用桌面安装脚本。已安装则直接启动，不自动升级。
+        2. 下载和安装可能耗时数分钟，进度与错误在 Termux 终端显示。官方目前仅发布 canary，并标注包运行不可靠；自动安装不能保证上游包可运行。
+        3. 本机 API Token 已在添加环境时随机生成。「下载并启动」会把令牌经 RUN_COMMAND stdin 写入 ~/.hermes-xiaoxing/token（0600），不放进命令行参数，也不打印到终端。
+        4. API 仅监听 127.0.0.1:8642；日志在 ~/.hermes-xiaoxing/logs/gateway.log。脚本检查健康状态，回到应用可点「测试连接与认证」。请求交给 Termux 不表示服务已就绪；终端能否自动打开还受系统后台启动限制。
+        5. 模型登录或 API Key 仍需本人提供。可点「配置模型提供商」运行官方 hermes setup（缺少 Hermes 时也会自动安装）。配置使用 ~/.hermes-xiaoxing，不修改 ~/.hermes。
+        6. 「停止」只结束带小星随机身份标记、且 HERMES_HOME 匹配的进程，不使用全局 pkill；端口被未知进程占用时只报告，不结束进程。
+        7. 本机配置固定共用 ~/.hermes-xiaoxing 与 127.0.0.1:8642；应用只应保留一个本机环境，避免多个环境争用同一目录和端口。
 
         限制
         Android 可能在息屏或内存紧张时回收后台 Termux 进程；wake-lock 和电池优化豁免只能降低风险，不保证 7×24 持续运行。官方 Termux 包当前只有 canary，且官方文档标注不可靠。
     """.trimIndent()
 
-    /** 给设置页展示的接入说明，包含官方安装步骤、权限要求与当前已知限制。 */
+    /** 给设置页展示的接入说明，包含自动安装、权限要求与当前已知限制。 */
     val instructions: String = INSTRUCTIONS_RAW.replace('§', '$')
 
     /** Termux 主包（com.termux）是否已安装。需要 manifest 的 `<queries>` 声明才能查询。 */
@@ -179,7 +168,7 @@ object TermuxRuntime {
 
     private fun labelFor(action: String): String = when (action) {
         "status" -> "小星 · 查看 Hermes 本机状态"
-        "start" -> "小星 · 启动 Hermes 本机网关"
+        "start" -> "小星 · 下载并启动 Hermes 本机网关"
         "stop" -> "小星 · 停止 Hermes 本机网关"
         "doctor" -> "小星 · Hermes 本机体检"
         else -> "小星 · 配置 Hermes 本机环境"

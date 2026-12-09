@@ -3,7 +3,7 @@
 #
 # 该文件是应用内置资产，只能通过 RUN_COMMAND 意图以 fixed 操作运行：
 #   status | start | stop | doctor | setup
-# 它不接受任意命令，不自动安装软件包，也不会修改或删除 ~/.hermes 下的数据。
+# 它不接受任意命令；首次启动自动从官方签名仓库安装，不修改或删除 ~/.hermes。
 #
 # 数据目录固定为 $HOME/.hermes-xiaoxing（HERMES_HOME），与应用其它配置隔离。
 # API 只绑定回环 127.0.0.1:8642。令牌由应用经 RUN_COMMAND 的 stdin 交付并写入
@@ -25,8 +25,9 @@ SCRIPT_FILE="${BIN_DIR}/hermes-local.sh"
 PORT="8642"
 BIND="127.0.0.1"
 PORT_HEX="21C2"
-DOCS_URL="https://hermes-agent.nousresearch.com/docs/getting-started/termux"
-KEY_FINGERPRINT="C572 B5FD D1A2 9CCF A9A9 12B6 840B 0848 E139 156D"
+DOCS_URL="https://hermesagent.com/docs/getting-started/termux"
+REPOSITORY="https://hermes-assets.nousresearch.com/releases/termux/canary"
+KEY_FINGERPRINT="C572B5FDD1A29CCFA9A912B6840B0848E139156D"
 ACTION="${1:-}"
 TOKEN=""
 LOCK_DIR=""
@@ -300,31 +301,44 @@ check_env_file() {
     return 0
 }
 
-print_install_help() {
-    cat <<'EOF'
-官方 Termux 安装步骤（脚本不会自动执行，也不会自动升级）：
-
-  pkg install curl gnupg
-  mkdir -p "$PREFIX/etc/apt/keyrings"
-  curl -fsSL \
-    https://hermes-assets.nousresearch.com/releases/termux/canary/key.asc \
-    -o "$PREFIX/etc/apt/keyrings/hermes-agent.asc"
-  gpg --show-keys --with-fingerprint "$PREFIX/etc/apt/keyrings/hermes-agent.asc"
-
-  仓库主指纹必须为：
-    C572 B5FD D1A2 9CCF A9A9 12B6 840B 0848 E139 156D
-  指纹不一致就停止，不要关闭签名校验。
-
-  printf '%s\n' \
-    "deb [signed-by=$PREFIX/etc/apt/keyrings/hermes-agent.asc] https://hermes-assets.nousresearch.com/releases/termux/canary hermes-canary main" \
-    > "$PREFIX/etc/apt/sources.list.d/hermes-agent.list"
-  pkg update
-  pkg install hermes-agent
-
-注意：官方文档当前明确标注 Termux 包“不能可靠运行”，且只有 canary 渠道，
-stable 尚未发布。安装或运行可能失败。小星不会静默安装、升级或绕过包管理器。
-文档：https://hermes-agent.nousresearch.com/docs/getting-started/termux
-EOF
+# 只在命令缺失时安装，不升级已有 Hermes。APT 验证签名和包哈希；禁止降级为无签名安装。
+ensure_hermes() {
+    find_hermes >/dev/null && return 0
+    say "首次使用：正在从 Hermes 官方 Termux 签名仓库下载并安装…"
+    say "下载与安装可能耗时数分钟，请保持联网，不要关闭 Termux。"
+    command -v apt-get >/dev/null || die "Termux 缺少 apt-get；请先修复基础环境。"
+    (
+        set -o pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        if ! command -v curl >/dev/null || ! command -v gpg >/dev/null; then
+            apt-get update || exit 1
+            apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold curl gnupg || exit 1
+        fi
+        local key fingerprint keyring source
+        key="$(mktemp "$RUN_DIR/repository-key.XXXXXX")" || exit 1
+        trap 'rm -f "$key"' EXIT
+        curl --fail --location --show-error --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 180 "$REPOSITORY/key.asc" -o "$key" || exit 1
+        fingerprint="$(gpg --batch --with-colons --show-keys "$key" | awk -F: '
+            $1 == "pub" { primary = 1; count++; next }
+            primary && $1 == "fpr" { print $10; primary = 0 }
+            END { if (count != 1) exit 1 }
+        ')" || exit 1
+        if [ "$fingerprint" != "$KEY_FINGERPRINT" ]; then
+            warn "仓库公钥指纹不匹配，已拒绝安装；未关闭签名验证。"
+            exit 1
+        fi
+        keyring="$PREFIX_DIR/etc/apt/keyrings/hermes-agent.asc"
+        source="$PREFIX_DIR/etc/apt/sources.list.d/hermes-agent.list"
+        mkdir -p "${keyring%/*}" "${source%/*}" || exit 1
+        chmod 644 "$key" || exit 1
+        mv -f "$key" "$keyring" || exit 1
+        printf '%s\n' "deb [signed-by=$keyring] $REPOSITORY hermes-canary main" > "$source" || exit 1
+        apt-get update || exit 1
+        apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold hermes-agent || exit 1
+    ) || die "Hermes 下载或安装失败，未启动。请检查上方网络、签名或包管理器错误后重试。"
+    find_hermes >/dev/null || die "安装完成但未找到 hermes，未启动。请运行诊断。"
+    say "Hermes 安装完成。"
 }
 
 print_official_warning() {
@@ -353,7 +367,7 @@ status_main() {
     if hb="$(find_hermes)"; then
         say "- hermes：${hb}"
     else
-        say "- hermes：未安装（可用 setup 查看官方安装步骤）"
+        say "- hermes：未安装（点击“下载并启动”将自动安装）"
     fi
 
     pid="$(running_pid)" || pid=""
@@ -388,7 +402,6 @@ start_main() {
     print_official_warning
 
     local hb existing code pid id i ok=0
-    hb="$(find_hermes)" || { print_install_help >&2; die "未找到 hermes 命令。请按上面的官方步骤安装（脚本不会自动安装）。"; }
 
     load_token || die "缺少 API Token。请先在应用的环境设置中填写至少 16 位令牌，再启动。"
     [ "${#TOKEN}" -ge 16 ] || die "API Token 太短：Hermes 要求至少 16 位，请重新填写。"
@@ -419,6 +432,9 @@ start_main() {
     if port_listening; then
         die "端口 ${BIND}:${PORT} 已被其他进程占用，且不是小星可验证的网关。小星不会结束未知进程；请先停止占用方或改用其他端口。"
     fi
+
+    ensure_hermes
+    hb="$(find_hermes)" || die "未找到已安装的 hermes。"
 
     id="xiaoxing-$(date +%s)-$$-${RANDOM}${RANDOM}"
     printf '%s' "$id" > "$ID_FILE" || die "无法写入身份文件。"
@@ -555,7 +571,7 @@ doctor_main() {
         fi
         [ -n "$value" ] && say "  版本：${value}"
     else
-        warn "- hermes：未找到。可用 setup 查看官方签名安装步骤。"
+        warn "- hermes：未找到。点击“下载并启动”将自动安装官方签名包。"
         critical=1
     fi
 
@@ -587,7 +603,7 @@ doctor_main() {
     fi
     if [ -f "$PREFIX_DIR/etc/apt/keyrings/hermes-agent.asc" ]; then
         say "- 仓库公钥：已存在"
-        say "  请手动核对指纹：${KEY_FINGERPRINT}"
+        say "  预期主指纹：${KEY_FINGERPRINT}"
         say "  gpg --show-keys --with-fingerprint \"$PREFIX_DIR/etc/apt/keyrings/hermes-agent.asc\""
     else
         say "- 仓库公钥：未安装"
@@ -600,17 +616,21 @@ doctor_main() {
 
 setup_main() {
     termux_prefix_ok || die "当前不是标准 Termux 环境；需要 ${PREFIX_DIR} 与 ${HOME_DIR}。"
+    ensure_layout
+    acquire_lock
     print_official_warning
     arch_ok || die "官方包仅支持 aarch64（arm64-v8a）；当前为 $(uname -m)。"
-
+    ensure_hermes
     local hb
-    hb="$(find_hermes)" || { print_install_help >&2; exit 1; }
-    ensure_layout
+    hb="$(find_hermes)" || die "未找到已安装的 hermes。"
+    rmdir "$LOCK_DIR" || die "无法释放安装锁。"
+    LOCK_DIR=""
+    trap - EXIT INT TERM
     export HERMES_HOME="$HERMES_HOME"
     say "即将运行 Hermes 官方交互式配置：$hb setup"
     say "- 配置与数据写入专用目录：${HERMES_HOME}"
     say "- 不会使用或修改 ~/.hermes；不会删除已有会话、记忆、技能"
-    say "- 不会自动安装软件包；请按官方提示操作，完成后回到小星点击“启动”"
+    say "- 按官方提示配置模型提供商，完成后回到小星点击“下载并启动”"
     say ""
     exec "$hb" setup
 }

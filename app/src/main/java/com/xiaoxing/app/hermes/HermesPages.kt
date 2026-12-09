@@ -66,12 +66,12 @@ fun HermesConnectionPage(vm: HermesViewModel) {
         if(state.active?.local == true) item { RemotePanel {
             Text("Termux 运行管理", fontSize = 20.sp)
             Text("Termux：${if(TermuxRuntime.installed(context)) "已安装" else "未安装"}；设备：${if(TermuxRuntime.supportedAbi()) "ARM64" else "官方包不支持此 ABI"}")
-            Text(TermuxRuntime.instructions)
             TextButton(text = "授予 Termux 命令权限", onClick = { permission.launch("com.termux.permission.RUN_COMMAND") })
-            listOf("setup" to "配置本机 Hermes", "start" to "启动本机实例", "status" to "查看实例状态", "doctor" to "运行诊断", "stop" to "停止本机实例").forEach { (action, label) ->
+            listOf("start" to "下载并启动本机 Hermes", "setup" to "配置模型提供商", "status" to "查看实例状态", "doctor" to "运行诊断", "stop" to "停止本机实例").forEach { (action, label) ->
                 TextButton(text = label, onClick = { vm.termux(action) })
             }
-            Text("启动命令已交给 Termux 不代表服务就绪。启动后请点“测试连接与认证”。系统可能终止后台进程，不能保证定时执行。")
+            Text("首次启动自动下载并安装，过程在 Termux 终端显示；失败不会继续启动。已安装则直接启动。回到此页可测试连接与认证；模型仍需登录或配置密钥。系统可能终止后台进程，不能保证定时执行。")
+            Text(TermuxRuntime.instructions)
         } }
     }
 }
