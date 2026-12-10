@@ -264,10 +264,7 @@ class LocalRuntimeEngine(private val context: Context) {
     }
 
     private fun download(url: String, dest: File, expectedBytes: Long, progress: (Int) -> Unit) {
-        val conn = URI(url).toURL().openConnection() as HttpURLConnection
-        conn.instanceFollowRedirects = false
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 30_000
+        val conn = openFollowingRedirects(url)
         try {
             check(conn.responseCode == 200) { "HTTP ${conn.responseCode}: $url" }
             val length = if (expectedBytes > 0) expectedBytes else conn.contentLength.toLong()
@@ -284,6 +281,29 @@ class LocalRuntimeEngine(private val context: Context) {
             }
         } finally {
             conn.disconnect()
+        }
+    }
+
+    /**
+     * 打开连接并跟随重定向（GitHub release → CDN）。最多 5 跳；每跳都要求 HTTPS，
+     * 不降级到 HTTP。内容信任不依赖 URL：下载后由 manifest SHA-256 校验。
+     */
+    private fun openFollowingRedirects(url: String, hops: Int = 0): HttpURLConnection {
+        require(hops < 5) { "重定向过多：$url" }
+        val conn = URI(url).toURL().openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 15_000
+        conn.readTimeout = 30_000
+        return when (conn.responseCode) {
+            in 300..399 -> {
+                val location = conn.getHeaderField("Location")
+                    ?: throw IllegalStateException("HTTP ${conn.responseCode} 无 Location：$url")
+                conn.disconnect()
+                val next = URI(url).resolve(location).toASCIIString()
+                require(next.startsWith("https://")) { "拒绝非 HTTPS 重定向：$next" }
+                openFollowingRedirects(next, hops + 1)
+            }
+            else -> conn
         }
     }
 
