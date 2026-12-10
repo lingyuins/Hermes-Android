@@ -16,6 +16,8 @@ object GuestScripts {
         export PATH=/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
+        apt-get install -y --no-install-recommends debconf apt-utils
+        dpkg --configure -a
         apt-get install -y --no-install-recommends git ca-certificates
         mkdir -p /opt/hermes
         if [ ! -d /opt/hermes/.git ]; then
