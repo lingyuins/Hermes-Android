@@ -73,6 +73,6 @@ class LocalRuntimeLayout(baseDir: File) {
     fun installedMarker(): File = File(root, ".installed")
 
     fun ensureDirs() {
-        logs.mkdirs(); home.mkdirs(); scripts.mkdirs()
+        logs.mkdirs(); home.mkdirs(); scripts.mkdirs(); tools.mkdirs(); proot.mkdirs()
     }
 }
