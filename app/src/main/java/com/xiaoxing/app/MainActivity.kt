@@ -245,6 +245,50 @@ private fun EmptyCopy(title: String, description: String) {
     Spacer(Modifier.height(12.dp)); Text(title, fontSize = 18.sp, fontWeight = FontWeight.Medium); Caption(description); Spacer(Modifier.height(8.dp))
 }
 @Composable
+private fun DiagnosticsPanel() {
+    val context = LocalContext.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val text = remember { buildDiagnostics(context) }
+    Panel {
+        Text("诊断日志", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Caption("已脱敏（token/key 不显示）。长按选择复制，或点下方按钮整体复制后发给开发者。")
+        SelectionContainer {
+            Text(text, fontSize = 11.sp, lineHeight = 16.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+        }
+        TextButton(text = "复制全部", onClick = {
+            clipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
+        }, modifier = Modifier.fillMaxWidth())
+    }
+}
+
+/** 汇总设备、运行时状态、运行时日志与近期 logcat；全部经脱敏。 */
+private fun buildDiagnostics(context: android.content.Context): String = buildString {
+    val engine = com.xiaoxing.app.hermes.runtime.LocalRuntimeEngine(context)
+    appendLine("== 设备 ==")
+    appendLine("版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · targetSdk 28")
+    appendLine("Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}) · ${android.os.Build.MODEL}")
+    appendLine("ABI ${android.os.Build.SUPPORTED_ABIS.joinToString()}")
+    appendLine("运行时版本 ${engine.installedVersion().ifBlank { "未安装" }}")
+    appendLine()
+    appendLine("== 本机运行时日志 ==")
+    val runtimeLog = engine.logTail(200)
+    if (runtimeLog.isEmpty()) appendLine("（无）") else runtimeLog.forEach { appendLine(it) }
+    appendLine()
+    appendLine("== 应用日志（近期） ==")
+    appendLine(logcatTail())
+}
+
+/** 读本进程近期 logcat；失败返回原因。已脱敏。 */
+private fun logcatTail(lines: Int = 300): String = try {
+    val process = ProcessBuilder("logcat", "-d", "-t", lines.toString(), "--pid=${android.os.Process.myPid()}")
+        .redirectErrorStream(true).start()
+    val text = process.inputStream.bufferedReader().readText()
+    process.waitFor()
+    com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus.redact(text).ifBlank { "（无）" }
+} catch (e: Exception) {
+    "读取失败：${e.message}"
+}
+@Composable
 private fun Entry(symbol: String, title: String, summary: String, action: () -> Unit) {
     ArrowPreference(title = title, summary = summary, startAction = { Text(symbol, fontSize = 22.sp) }, onClick = action)
 }
@@ -306,7 +350,7 @@ private fun routeTitle(route: String): String = when(route) {
     "usage" -> "用量"; "apps" -> "连接应用"; "devices" -> "连接设备"; "skills" -> "技能"
     "tools" -> "连接聊天工具"; "appearance" -> "外观"; "background" -> "后台优化"
     "shares" -> "分享链接管理"; "about" -> "关于小星"; "support" -> "联系支持"
-    "search" -> "搜索"; "service" -> "运行环境"; "jobs" -> "Hermes 定时任务"; else -> "设置"
+    "search" -> "搜索"; "service" -> "运行环境"; "jobs" -> "Hermes 定时任务"; "logs" -> "诊断日志"; else -> "设置"
 }
 
 @Composable
@@ -338,6 +382,7 @@ private fun SettingsPage(route: String, vm: AppViewModel, notes: List<Note>, ope
                     item { ArrowPreference(title = "分享链接管理", onClick = { open("shares") }) }
                 } } }
                 item { PreferenceCategory(title = "其他"); Card { CardListGroup {
+                    item { ArrowPreference(title = "诊断日志", summary = "查看并复制运行日志，便于反馈问题", onClick = { open("logs") }) }
                     item { ArrowPreference(title = "关于小星", onClick = { open("about") }) }
                     item { ArrowPreference(title = "联系支持", summary = "查看反馈所需信息", onClick = { open("support") }) }
                 } } }
@@ -356,6 +401,7 @@ private fun SettingsPage(route: String, vm: AppViewModel, notes: List<Note>, ope
                 item { Panel { EmptyCopy("还没有${routeTitle(route).removePrefix("连接")}", "接入 Hermes 后，这里将显示已授权的连接、状态与管理入口。当前没有建立任何远程连接。"); TextButton(text = "查看服务接入", onClick = { open("service") }) } }
                 if(route == "tools") item { Panel { Text("聊天工具", fontWeight = FontWeight.Bold); Caption("Telegram · QQ\n需要服务端提供绑定与推送能力，当前均未连接。") } }
             }
+            "logs" -> item { DiagnosticsPanel() }
             "background" -> item { Panel { Text("后台连接未启动", fontSize = 20.sp, fontWeight = FontWeight.Bold); Text("接入服务后，后台持续连接需要前台服务和常驻通知。当前版本不会悄悄启动后台任务。", lineHeight = 27.sp); TextButton(text = "打开应用系统设置", onClick = { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:${context.packageName}"))) }) } }
             "shares" -> item { Panel { EmptyCopy("还没有分享链接", "本机笔记未上传，也未生成公开链接。接入分享服务后才能创建、查看和撤销链接。") } }
             "about" -> item { Panel { Text("✦ 小星", fontSize = 32.sp, fontWeight = FontWeight.Bold); Text("Hermes Android", fontSize = 18.sp); Caption("版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"); Text("一个安静、亲切的生活搭子。\n聊天、安排、记忆和灵感，都有自己的位置。", lineHeight = 28.sp); Caption("界面使用 COUI 2.1.0（Apache-2.0）\n本机已保存 ${notes.size} 条内容。\n当前为本地应用骨架，远程能力尚未接入。") } }
