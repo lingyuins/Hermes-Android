@@ -36,15 +36,11 @@ APK：`app/build/outputs/apk/debug/app-debug.apk`。
 
 ## 手机本机 Hermes
 
-采用标准 Termux 伴随运行，不把 Python/Node 运行环境塞入 APK。在运行环境页添加本机环境，授权 `com.termux.permission.RUN_COMMAND` 并在 Termux 启用 `allow-external-apps=true`，然后点击“下载并启动本机 Hermes”。首次自动从官方 Termux 签名仓库下载并安装，成功后立即启动；已安装则直接启动，不自动升级。下载与安装进度、错误在 Termux 终端显示。模型登录或 API Key 需本人提供，可通过“配置模型提供商”运行官方配置；回到应用可测试连接与认证。
+小星内置 Linux 运行环境（PRoot + Ubuntu 24.04），无需安装 Termux。在运行环境页添加本机环境，点击“安装并启动”即可下载、校验并启动 Hermes。首次运行下载约 30 MB 的 Ubuntu base 和固定版本的 Hermes；已安装则直接启动，不自动升级。
 
-托管实例固定使用 `http://127.0.0.1:8642`，配置、数据和日志在 Termux 的 `~/.hermes-xiaoxing`；不修改已有 `~/.hermes`。Token 经 stdin 交付，不放入进程命令行。停止仅针对具有小星身份标记的进程，不结束其它 Hermes 实例。仅支持一个托管本机环境。
+托管实例固定使用 `http://127.0.0.1:8642`，配置和数据在应用私有目录，不影响系统其他应用。模型登录或 API Key 需本人提供；可通过“配置模型提供商”填写。Android 可能回收后台进程，不能保证熄屏定时任务；需要可靠自动执行时使用远端常驻实例。本机运行 Agent 也不等于离线模型推理。
 
-自动安装使用官方 Android 下载地址 `hermes-assets.nousresearch.com`，不是 GitHub 源码或桌面安装脚本。下载公钥后严格核对主指纹 `C572 B5FD D1A2 9CCF A9A9 12B6 840B 0848 E139 156D`，由 APT 验证仓库签名和包哈希；下载、签名或安装失败立即停止，不绕过验证，不继续启动。
-
-**上游限制**：官方文档目前标记 Termux canary 包不可靠、没有 stable，且只支持标准 `com.termux` 的 ARM64 设备。自动安装与启动不代表已在真机验证官方包；x86_64 模拟器不能证明 ARM64 运行兼容。首次安装 Termux 和系统授权不能静默绕过。Android 可能杀死后台进程，不能保证熄屏定时任务；需要可靠自动执行时使用远端常驻实例。本机运行 Agent 也不等于离线模型推理。
-
-协议参考：<https://hermesagent.com/docs/user-guide/features/api-server>；本机参考：<https://hermesagent.com/docs/getting-started/termux>。
+**构建边界**：本机运行将 targetSdk 降至 28，以允许 PRoot 从应用私有目录执行 guest 文件；这意味着当前构建按直接 APK 分发，不适合 Google Play 上架。x86_64 模拟器不能证明 ARM64 真机兼容；真实 arm64 设备验证缺失时仅报告模拟器覆盖。
 
 ## 结构
 
