@@ -23,6 +23,7 @@ object ProotLauncher {
             prootBinary.absolutePath,
             "-r", layout.rootfs.absolutePath,
             "-0", // 伪装 root：dpkg/apt 需要 superuser 身份。
+            "--link2symlink", // Android f2fs/SELinux 拦截硬链接，dpkg backup 需要转成符号链接。
             "-b", "/dev",
             "-b", "/proc",
             // guest 内只暴露应用私有目录；不绑定共享存储、不绑定其他应用数据。

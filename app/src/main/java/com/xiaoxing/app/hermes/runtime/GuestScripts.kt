@@ -13,7 +13,7 @@ object GuestScripts {
     fun installHermes(manifest: RuntimeManifest): String = """
         set -eu
         export HOME=/home/xiaoxing
-        export PATH=/opt/tools/bin:/usr/local/bin:/usr/bin:/bin
+        export PATH=/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
         apt-get install -y --no-install-recommends git ca-certificates
@@ -33,7 +33,7 @@ object GuestScripts {
         set -eu
         export HOME=/home/xiaoxing
         export HERMES_HOME=/home/xiaoxing
-        export PATH=/opt/tools/bin:/usr/local/bin:/usr/bin:/bin
+        export PATH=/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         cd /opt/hermes
         exec uv run hermes gateway run --replace
     """.trimIndent() + "\n"
