@@ -9,7 +9,8 @@ android {
     defaultConfig {
         applicationId = "com.xiaoxing.app"
         minSdk = 26
-        targetSdk = 35
+        // targetSdk 28：允许 PRoot 从应用私有目录 exec guest 文件；仅适合直接 APK 分发，不上 Google Play。
+        targetSdk = 28
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -37,6 +38,7 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.6.2")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+    implementation("org.apache.commons:commons-compress:1.27.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

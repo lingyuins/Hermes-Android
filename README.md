@@ -47,8 +47,9 @@ APK：`app/build/outputs/apk/debug/app-debug.apk`。
 - `MainActivity.kt`：COUI 主题、主导航、主页面、设置子页和编辑详情流程。
 - `AppViewModel.kt`：界面状态与串行持久化操作。
 - `data/Notebook.kt`：数据模型、存储接口、本地实现与检索。
-- `hermes/`：HTTP/SSE 协议、安全环境存储、运行状态、COUI 连接页面与 Termux 适配。
-- `src/main/assets/hermes-local.sh`：固定的 Termux 本机生命周期脚本。
-- `src/androidTest`：设备上的内容新增、详情和删除回归检查。
+- `hermes/`：HTTP/SSE 协议、安全环境存储、运行状态、COUI 连接页面。
+- `hermes/runtime/`：本机运行时：manifest 解析、下载/校验/解压（`RuntimeInstaller`、`ArchiveSupport`）、guest 脚本（`GuestScripts`）、PRoot 启动（`ProotLauncher`）、Android 引擎与前台服务（`LocalRuntimeEngine`、`HermesRuntimeService`）、状态机（`LocalRuntimeState`）。
+- `src/main/assets/runtime-manifest.json`：固定的运行时清单（版本、ABI、SHA-256、下载源）。
+- `src/androidTest`：设备上的内容新增、详情、删除和本机运行时页面回归检查。
 
 COUI：<https://github.com/suqi8/coui>，Apache-2.0。

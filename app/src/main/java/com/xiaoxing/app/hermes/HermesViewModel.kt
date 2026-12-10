@@ -1,8 +1,17 @@
 package com.xiaoxing.app.hermes
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.xiaoxing.app.hermes.runtime.HermesRuntimeService
+import com.xiaoxing.app.hermes.runtime.LocalPhase
+import com.xiaoxing.app.hermes.runtime.LocalRuntimeEngine
+import com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -20,10 +29,13 @@ data class HermesState(
     val runStatus: String = "", val output: String = "", val events: List<String> = emptyList(), val lastSeq: Long = -1,
     val pending: Boolean = false, val models: List<RemoteRow> = emptyList(),
     val selectedModel: String = "", val selectedProvider: String = "", val approval: String? = null,
-    val skills: List<RemoteRow> = emptyList(), val jobs: List<RemoteRow> = emptyList(), val error: String? = null)
+    val skills: List<RemoteRow> = emptyList(), val jobs: List<RemoteRow> = emptyList(), val error: String? = null,
+    val local: LocalRuntimeStatus = LocalRuntimeStatus())
 
 class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private val store = EnvironmentStore(app)
+    private val engine = LocalRuntimeEngine(app)
+    private var localJob: Job? = null
     private val mutable = MutableStateFlow(HermesState())
     val state = mutable.asStateFlow()
     private var generation = 0
@@ -33,7 +45,23 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingKey: String = ""
     private var sessionOffset = 0
     private fun change(block: (HermesState) -> HermesState) { mutable.update(block) }
+    private val runtimeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val running = intent.getBooleanExtra(HermesRuntimeService.EXTRA_RUNNING, false)
+            val error = intent.getStringExtra(HermesRuntimeService.EXTRA_ERROR)
+            change {
+                it.copy(local = if (running) it.local.advance(LocalPhase.Running, "就绪")
+                else if (error != null) it.local.fail(error)
+                else it.local.advance(LocalPhase.WaitingModel, "已停止"))
+            }
+        }
+    }
     init {
+        ContextCompat.registerReceiver(
+            app, runtimeReceiver, IntentFilter(HermesRuntimeService.BROADCAST_STATUS),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        refreshLocalStatus()
         try {
             val environments = store.environments()
             val active = environments.find { it.id == store.active() }
@@ -103,6 +131,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         store.activate(id)
         mutable.value = HermesState(environments = store.environments(), active = store.environments().find { it.id == id })
         try { restore(mutable.value.active) } catch (_: Exception) { change { it.copy(error = "恢复环境失败") } }
+        if (mutable.value.active?.local == true) localStart()
     }
     fun remove(id: String) {
         if(mutable.value.busy) return
@@ -263,14 +292,74 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         request(client, "POST", "api/jobs", JSONObject().put("name", name).put("schedule", schedule).put("prompt", prompt).put("deliver", "local"))
         loadJobs(client)
     }
-    fun termux(action: String) {
-        try {
-            val active = mutable.value.active ?: error("请先配置本机环境")
-            require(active.local) { "请先选择本机环境" }
-            TermuxRuntime.launch(getApplication(), action, store.token(active.id))
-        } catch(e: Exception) { change { it.copy(error = e.message ?: "Termux 启动失败") } }
+
+    private fun localStatus(block: (LocalRuntimeStatus) -> LocalRuntimeStatus) =
+        change { it.copy(local = block(it.local)) }
+
+    /** 安装并启动本机 Hermes：下载/校验/解压/安装 → 前台服务启动。串行，失败 fail-closed。 */
+    fun localInstall() {
+        if (localJob?.isActive == true) return
+        val env = mutable.value.active
+        if (env == null || !env.local) { change { it.copy(error = "请先选择本机环境") }; return }
+        localJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val token = store.token(env.id)
+                engine.install(token) { phase, detail ->
+                    localStatus { it.advance(phase, detail).appendLog("$phase: $detail") }
+                }
+                localStatus { it.advance(LocalPhase.Starting, "启动网关").appendLog("启动前台服务") }
+                withContext(Dispatchers.Main) { HermesRuntimeService.start(getApplication(), token) }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (e: Exception) {
+                localStatus { it.fail(e.message ?: "安装失败").appendLog("失败：${e.message}") }
+            }
+        }
     }
-    override fun onCleared() { observer?.cancel(); streamApi?.close() }
+
+    /** 启动已安装的本机网关（打开小星时自动恢复也走这里）。 */
+    fun localStart() {
+        val env = mutable.value.active ?: return
+        if (!env.local || !engine.isInstalled()) return
+        viewModelScope.launch(Dispatchers.Main) {
+            HermesRuntimeService.start(getApplication(), store.token(env.id))
+            localStatus { it.advance(LocalPhase.Starting, "启动网关") }
+        }
+    }
+
+    fun localStop() {
+        if (mutable.value.local.busy) return
+        localStatus { it.advance(LocalPhase.Stopping) }
+        viewModelScope.launch(Dispatchers.IO) {
+            HermesRuntimeService.stop(getApplication())
+            localStatus { it.advance(LocalPhase.WaitingModel, "已停止") }
+        }
+    }
+
+    /** 配置模型提供商：写入 guest 配置，key 不落日志。 */
+    fun localConfigureModel(provider: String, model: String, providerKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val env = mutable.value.active ?: error("请先选择本机环境")
+                engine.writeGuestConfig(store.token(env.id), provider, model, providerKey)
+                localStatus { it.appendLog("已写入模型配置：$provider / $model") }
+            } catch (e: Exception) { change { it.copy(error = e.message ?: "配置失败") } }
+        }
+    }
+
+    fun refreshLocalStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val phase = when {
+                !engine.isInstalled() -> LocalPhase.NotInstalled
+                else -> mutable.value.local.phase.takeIf { it != LocalPhase.NotInstalled } ?: LocalPhase.WaitingModel
+            }
+            localStatus { it.copy(phase = phase, runtimeVersion = engine.installedVersion(), log = engine.logTail()) }
+        }
+    }
+
+    override fun onCleared() {
+        observer?.cancel(); streamApi?.close(); localJob?.cancel()
+        getApplication<Application>().unregisterReceiver(runtimeReceiver)
+    }
 }
 private fun rows(array: JSONArray, convert: (JSONObject) -> RemoteRow): List<RemoteRow> = List(array.length()) { convert(array.getJSONObject(it)) }
 private fun contentText(value: Any?): String = when(value) {

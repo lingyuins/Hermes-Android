@@ -1,21 +1,17 @@
 package com.xiaoxing.app.hermes
 
-import android.Manifest
-import android.content.pm.PackageManager
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.xiaoxing.app.hermes.runtime.LocalPhase
 import io.github.suqi8.coui.kmp.basic.*
 import io.github.suqi8.coui.kmp.preference.*
 import io.github.suqi8.coui.kmp.theme.COUITheme
@@ -24,7 +20,6 @@ import java.security.SecureRandom
 @Composable
 fun HermesConnectionPage(vm: HermesViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
-    val context = LocalContext.current
     var editing by rememberSaveable { mutableStateOf(false) }
     var editId by rememberSaveable { mutableStateOf<String?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
@@ -32,13 +27,11 @@ fun HermesConnectionPage(vm: HermesViewModel) {
     var token by remember { mutableStateOf("") }
     var local by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<String?>(null) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if(granted) vm.termux("status")
-    }
+    var modelDialog by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { RemotePanel { Text("运行环境", fontSize = 24.sp); Text(state.status); Text("远端仅允许 HTTPS；本机可使用回环 HTTP。Token 由 Android Keystore 加密保存。"); if(state.busy) Text("请求处理中…") } }
         items(state.environments, key = { it.id }) { env -> RemotePanel {
-            Text(env.name, fontSize = 20.sp); Text(env.baseUrl); Text(if(env.local) "Termux 本机运行" else "远端 Hermes")
+            Text(env.name, fontSize = 20.sp); Text(env.baseUrl); Text(if(env.local) "本机 Hermes（内置运行时）" else "远端 Hermes")
             TextButton(text = if(state.active?.id == env.id) "当前环境" else "切换到此环境", enabled = !state.busy && state.active?.id != env.id, onClick = { vm.select(env.id) })
             TextButton(text = "编辑连接", enabled = !state.busy, onClick = { editId = env.id; name = env.name; base = env.baseUrl; token = ""; local = env.local; editing = true })
             TextButton(text = "删除环境", enabled = !state.busy, onClick = { confirmDelete = env.id })
@@ -64,15 +57,42 @@ fun HermesConnectionPage(vm: HermesViewModel) {
             Text("支持：${state.features.sorted().joinToString("、").ifEmpty { "尚未检测" }}", fontSize = 13.sp)
         } }
         if(state.active?.local == true) item { RemotePanel {
-            Text("Termux 运行管理", fontSize = 20.sp)
-            Text("Termux：${if(TermuxRuntime.installed(context)) "已安装" else "未安装"}；设备：${if(TermuxRuntime.supportedAbi()) "ARM64" else "官方包不支持此 ABI"}")
-            TextButton(text = "授予 Termux 命令权限", onClick = { permission.launch("com.termux.permission.RUN_COMMAND") })
-            listOf("start" to "下载并启动本机 Hermes", "setup" to "配置模型提供商", "status" to "查看实例状态", "doctor" to "运行诊断", "stop" to "停止本机实例").forEach { (action, label) ->
-                TextButton(text = label, onClick = { vm.termux(action) })
+            Text("本机 Hermes 运行时", fontSize = 20.sp)
+            Text("阶段：${state.local.phase.label}　${state.local.detail}")
+            if(state.local.runtimeVersion.isNotBlank()) Text("运行时版本：${state.local.runtimeVersion}", fontSize = 13.sp)
+            when(state.local.phase) {
+                LocalPhase.NotInstalled, LocalPhase.Failed ->
+                    TextButton(text = "安装并启动", enabled = !state.local.busy, onClick = vm::localInstall)
+                LocalPhase.WaitingModel ->
+                    Row { TextButton(text = "启动", onClick = vm::localStart); TextButton(text = "配置模型提供商", onClick = { modelDialog = true }) }
+                LocalPhase.Running ->
+                    Row { TextButton(text = "停止", onClick = vm::localStop); TextButton(text = "重启", onClick = { vm.localStop(); vm.localStart() }); TextButton(text = "配置模型提供商", onClick = { modelDialog = true }) }
+                else -> Text("处理中…", fontSize = 13.sp)
             }
-            Text("首次启动自动下载并安装，过程在 Termux 终端显示；失败不会继续启动。已安装则直接启动。回到此页可测试连接与认证；模型仍需登录或配置密钥。系统可能终止后台进程，不能保证定时执行。")
-            Text(TermuxRuntime.instructions)
+            if(state.local.log.isNotEmpty()) {
+                Text("日志", fontSize = 16.sp)
+                state.local.log.takeLast(8).forEach { Text(it, fontSize = 12.sp, color = COUITheme.colorScheme.labelSecondary) }
+            }
+            Text("首次安装下载约 30 MB Ubuntu base 与固定版本 Hermes；已安装则直接启动，不自动升级。API 仅监听 127.0.0.1:8642，数据在应用私有目录。", fontSize = 13.sp)
         } }
+    }
+    if(modelDialog) {
+        var provider by rememberSaveable { mutableStateOf("") }
+        var model by rememberSaveable { mutableStateOf("") }
+        var providerKey by remember { mutableStateOf("") }
+        RemotePanel {
+            Text("配置模型提供商", fontSize = 20.sp)
+            RemoteField(provider, { provider = it }, "Provider（如 openai、anthropic）")
+            RemoteField(model, { model = it }, "模型名（如 gpt-4.1）")
+            RemoteField(providerKey, { providerKey = it }, "Provider API Key", secret = true)
+            Text("Key 仅写入应用私有目录下的 Hermes 配置，不进入日志。", fontSize = 13.sp)
+            Row {
+                TextButton(text = "保存", enabled = provider.isNotBlank() && model.isNotBlank() && providerKey.isNotBlank(), onClick = {
+                    vm.localConfigureModel(provider, model, providerKey); providerKey = ""; modelDialog = false
+                })
+                TextButton(text = "取消", onClick = { providerKey = ""; modelDialog = false })
+            }
+        }
     }
 }
 

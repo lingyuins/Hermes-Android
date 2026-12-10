@@ -1,0 +1,333 @@
+package com.xiaoxing.app.hermes.runtime
+
+import android.content.Context
+import android.os.Build
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.nio.channels.FileLock
+
+/**
+ * 本机运行时引擎：应用私有目录下的下载、校验、解压、Hermes 安装、PRoot 启动/停止。
+ *
+ * 所有方法都是阻塞的，调用方须在后台线程执行；并发由 [lock] 文件锁 + 调用方串行化保证。
+ * 失败 fail-closed：staging 不完整时不切换 rootfs，已启动进程身份不匹配时不杀。
+ */
+class LocalRuntimeEngine(private val context: Context) {
+    val layout = LocalRuntimeLayout(context.filesDir)
+
+    private val manifest: RuntimeManifest by lazy {
+        RuntimeManifest.fromJson(
+            JSONObject(
+                context.assets.open("runtime-manifest.json").use {
+                    it.readBytes().toString(Charsets.UTF_8)
+                },
+            ),
+        )
+    }
+
+    fun abi(): String = Build.SUPPORTED_ABIS.firstOrNull { it in RuntimeManifest.SUPPORTED_ABIS }
+        ?: throw UnsupportedOperationException(
+            "设备 ABI 不受支持：${Build.SUPPORTED_ABIS.joinToString()}（仅支持 arm64-v8a、x86_64）",
+        )
+
+    fun isInstalled(): Boolean = layout.installedMarker().isFile && layout.rootfs.isDirectory
+
+    fun installedVersion(): String =
+        layout.installedMarker().takeIf { it.isFile }?.readText()?.trim().orEmpty()
+
+    /** 读取受限日志尾部，供 UI 展示；不含 token。 */
+    fun logTail(lines: Int = 50): List<String> =
+        File(layout.logs, "gateway.log").takeIf { it.isFile }
+            ?.readLines()?.takeLast(lines)?.map { LocalRuntimeStatus.redact(it) }.orEmpty()
+
+    /**
+     * 下载 + 校验 + 解压 + 安装 Hermes。全过程在 [report] 中报告阶段与进度。
+     * 幂等：已安装且版本匹配时直接返回；中断后重入会清理 staging 重来。
+     */
+    fun install(token: String, report: (LocalPhase, String) -> Unit) {
+        require(token.length >= 16) { "token 太短" }
+        layout.ensureDirs()
+        val abi = abi()
+        if (isInstalled() && installedVersion() == manifest.runtimeVersion) {
+            report(LocalPhase.WaitingModel, "已安装 ${manifest.runtimeVersion}")
+            return
+        }
+        withLock {
+            if (isInstalled() && installedVersion() == manifest.runtimeVersion) return@withLock
+            layout.staging.deleteRecursively()
+            layout.staging.mkdirs()
+            try {
+                downloadUbuntuBase(abi, report)
+                extractProot(abi, report)
+                downloadTools(abi, report)
+                report(LocalPhase.Extracting, "解压 rootfs")
+                swapRootfs()
+                report(LocalPhase.InstallingHermes, "安装 Hermes ${manifest.hermes.version}")
+                runGuestScript(GuestScripts.installHermes(manifest), token, report)
+                writeGuestConfig(token)
+                File(layout.root, ".installed").writeText(manifest.runtimeVersion)
+                report(LocalPhase.WaitingModel, "安装完成")
+            } catch (e: Exception) {
+                layout.staging.deleteRecursively()
+                throw e
+            }
+        }
+    }
+
+    /** 写入 guest 配置：API server loopback + token（0600）。不含 provider key。 */
+    fun writeGuestConfig(token: String, provider: String = "", model: String = "", providerKey: String = "") {
+        HermesInstaller.install(
+            rootfs = layout.rootfs,
+            hermesHome = layout.home,
+            token = token,
+            provider = provider,
+            model = model,
+            providerKey = providerKey,
+            download = { target -> target.mkdirs() },
+        )
+        // .env 含 API_SERVER_KEY=token；确保权限 0600。
+        File(layout.home, ".env").setReadable(false, false)
+        File(layout.home, ".env").setReadable(true, true)
+    }
+
+    /** 启动网关：前台服务调用；阻塞直到健康检查通过或失败。 */
+    fun startGateway(token: String, report: (String) -> Unit): Process {
+        check(isInstalled()) { throw ProotLauncher.NotInstalled() }
+        if (ProotLauncher.portListening()) throw RuntimeProcessOwnership.PortInUse(ProotLauncher.PORT)
+        val proot = File(layout.proot, "usr/bin/proot")
+        val script = "run-gateway.sh"
+        File(layout.scripts, script).writeText(GuestScripts.runGateway())
+        val argv = ProotLauncher.prootArgv(layout, proot, script)
+        val builder = ProcessBuilder(argv)
+        builder.environment().putAll(ProotLauncher.env(token, layout.markerValue))
+        builder.redirectErrorStream(true)
+        val log = File(layout.logs, "gateway.log")
+        builder.redirectOutput(ProcessBuilder.Redirect.appendTo(log))
+        report("启动 PRoot 进程")
+        val process = builder.start()
+        layout.pidFile.writeText(pidOf(process).toString())
+        return process
+    }
+
+    /** 健康检查：最多等待 [timeoutMs]，每 500ms 探测一次。 */
+    fun awaitHealthy(timeoutMs: Long = 60_000): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (ProotLauncher.healthy(::healthCode)) return true
+            Thread.sleep(500)
+        }
+        return false
+    }
+
+    private fun healthCode(path: String): Int {
+        val conn = URI("http://${ProotLauncher.HOST}:${ProotLauncher.PORT}$path").toURL()
+            .openConnection() as HttpURLConnection
+        conn.connectTimeout = 3000; conn.readTimeout = 3000
+        return try {
+            conn.responseCode
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 停止：只结束身份匹配进程。返回是否实际停止了进程。 */
+    fun stopGateway(): Boolean {
+        val pid = layout.pidFile.takeIf { it.isFile }?.readText()?.trim()?.toIntOrNull() ?: return false
+        if (!ProotLauncher.ownsProcess(pid, layout.markerValue, ::readEnviron)) return false
+        android.os.Process.killProcess(pid)
+        layout.pidFile.delete()
+        return true
+    }
+
+    private fun readEnviron(pid: Int): ByteArray? = try {
+        File("/proc/$pid/environ").readBytes()
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Android Runtime 的 ProcessImpl 暴露 pid 字段；反射失败时返回 -1（停止逻辑会因读不到 environ 而拒绝）。 */
+    private fun pidOf(process: Process): Int = try {
+        val field = process.javaClass.getDeclaredField("pid").apply { isAccessible = true }
+        field.getInt(process)
+    } catch (_: Exception) {
+        try {
+            val method = process.javaClass.getMethod("pid")
+            (method.invoke(process) as Long).toInt()
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    // ---- 下载与解压 ----
+
+    private fun downloadUbuntuBase(abi: String, report: (LocalPhase, String) -> Unit) {
+        val archive = manifest.ubuntu.archives.getValue(abi)
+        val dest = File(layout.staging, archive.file)
+        report(LocalPhase.Downloading, "Ubuntu ${manifest.ubuntu.version} base（约 ${archive.bytes / 1024 / 1024} MB）")
+        download("${manifest.ubuntu.baseUrl}/${archive.file}", dest, archive.bytes) { pct ->
+            report(LocalPhase.Downloading, "Ubuntu base $pct%")
+        }
+        report(LocalPhase.Verifying, "Ubuntu base")
+        BufferedInputStream(dest.inputStream()).use {
+            RuntimeInstaller.verifySha256(abi, "ubuntu", archive.file, it, manifest)
+        }
+    }
+
+    private fun extractProot(abi: String, report: (LocalPhase, String) -> Unit) {
+        val debs = manifest.proot.debs.getValue(abi)
+        report(LocalPhase.Downloading, "PRoot ${manifest.proot.version}")
+        for (deb in debs.all) {
+            val url = "${manifest.proot.debBaseUrl}/${debDir(deb.file)}/${deb.file}"
+            val file = File(layout.staging, deb.file)
+            download(url, file, -1) { }
+            BufferedInputStream(file.inputStream()).use {
+                RuntimeInstaller.verifySha256(abi, debKind(deb.file), deb.file, it, manifest)
+            }
+        }
+        report(LocalPhase.Extracting, "PRoot")
+        val dest = layout.proot.apply { deleteRecursively(); mkdirs() }
+        for (deb in debs.all) {
+            BufferedInputStream(File(layout.staging, deb.file).inputStream()).use {
+                ArchiveSupport.undeb(it, dest)
+            }
+        }
+        File(dest, "usr/bin/proot").setExecutable(true, true)
+    }
+
+    private fun downloadTools(abi: String, report: (LocalPhase, String) -> Unit) {
+        // 最小工具集：uv（Python/依赖管理）+ git 由 ubuntu base 内 apt 安装改为：
+        // ubuntu base 不含 git；guest 安装脚本需要 git。用 uv standalone python 自带？
+        // 设计固定：只下载 uv + python standalone；git 通过 rootfs 内 apt 安装。
+        report(LocalPhase.Downloading, "Python/uv 工具链")
+        val tools = manifest.toolsSection
+        for ((name, target) in tools) {
+            val file = File(layout.staging, target.file)
+            download("${target.url}/${target.file}", file, -1) { }
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(1 shl 16)
+                while (true) {
+                    val n = input.read(buf); if (n < 0) break; digest.update(buf, 0, n)
+                }
+            }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            check(actual.equals(target.sha256, ignoreCase = true)) { "SHA-256 mismatch: $name" }
+        }
+        report(LocalPhase.Extracting, "工具链")
+        val dest = File(layout.staging, "tools").apply { mkdirs() }
+        for ((_, target) in tools) {
+            val file = File(layout.staging, target.file)
+            val wrapper = when {
+                target.file.endsWith(".tar.gz") || target.file.endsWith(".tgz") -> ArchiveSupport.Wrapper.GZIP
+                target.file.endsWith(".tar.xz") -> ArchiveSupport.Wrapper.XZ
+                else -> ArchiveSupport.Wrapper.NONE
+            }
+            BufferedInputStream(file.inputStream()).use { ArchiveSupport.untar(it, dest, wrapper) }
+        }
+    }
+
+    private fun swapRootfs() {
+        // staging/ubuntu 已含解压好的 rootfs？不：ubuntu base 下载后是 tar.gz，需解压。
+        val rootfsTarget = File(layout.staging, "rootfs")
+        rootfsTarget.mkdirs()
+        val archive = File(layout.staging, manifest.ubuntu.archives.getValue(abi()).file)
+        BufferedInputStream(archive.inputStream()).use {
+            ArchiveSupport.untar(it, rootfsTarget, ArchiveSupport.Wrapper.GZIP)
+        }
+        // 移入工具链。
+        val toolsSrc = File(layout.staging, "tools")
+        if (toolsSrc.isDirectory) {
+            toolsSrc.copyRecursively(File(rootfsTarget, "opt/tools"), overwrite = true)
+        }
+        layout.ensureDirs()
+        RuntimeInstaller.atomicSwap(rootfsTarget, layout.rootfs, layout.backup)
+    }
+
+    private fun runGuestScript(script: String, token: String, report: (LocalPhase, String) -> Unit) {
+        val name = "install-${System.currentTimeMillis()}.sh"
+        File(layout.scripts, name).writeText(script)
+        val proot = File(layout.proot, "usr/bin/proot")
+        val argv = ProotLauncher.prootArgv(layout, proot, name)
+        val builder = ProcessBuilder(argv)
+        builder.environment().putAll(ProotLauncher.env(token, layout.markerValue))
+        builder.redirectErrorStream(true)
+        val process = builder.start()
+        val output = process.inputStream.bufferedReader().readText()
+        val code = process.waitFor()
+        if (code != 0) {
+            throw ProotLauncher.StartFailed("guest 安装脚本退出码 $code：${output.takeLast(400)}")
+        }
+    }
+
+    private fun download(url: String, dest: File, expectedBytes: Long, progress: (Int) -> Unit) {
+        val conn = URI(url).toURL().openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 15_000
+        conn.readTimeout = 30_000
+        try {
+            check(conn.responseCode == 200) { "HTTP ${conn.responseCode}: $url" }
+            val length = if (expectedBytes > 0) expectedBytes else conn.contentLength.toLong()
+            conn.inputStream.use { input ->
+                FileOutputStream(dest).use { out ->
+                    val buf = ByteArray(1 shl 16)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf); if (n < 0) break
+                        out.write(buf, 0, n); total += n
+                        if (length > 0) progress(((total * 100) / length).toInt())
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun <T> withLock(block: () -> T): T {
+        layout.root.mkdirs()
+        val channel = java.io.RandomAccessFile(layout.lock, "rw").channel
+        val lock: FileLock = channel.lock()
+        return try {
+            block()
+        } finally {
+            lock.release(); channel.close()
+        }
+    }
+
+    private fun debDir(file: String): String = when {
+        file.startsWith("proot") -> "p/proot"
+        file.startsWith("libtalloc") -> "libt/libtalloc"
+        file.startsWith("libandroid-shmem") -> "liba/libandroid-shmem"
+        else -> ""
+    }
+
+    private fun debKind(file: String): String = when {
+        file.startsWith("proot") -> "proot"
+        file.startsWith("libtalloc") -> "libtalloc"
+        else -> "libandroid-shmem"
+    }
+
+    private val RuntimeManifest.toolsSection: List<Pair<String, ToolTarget>>
+        get() {
+            val abi = abi()
+            return listOf("uv", "python").map { name ->
+                name to ToolTarget(toolFile(name, abi), toolSha(name, abi), toolUrl(name, abi))
+            }
+        }
+
+    private fun toolSha(tool: String, abi: String): String = toolsJson.getJSONObject(tool).getJSONObject("targets").getJSONObject(abi).getString("sha256")
+    private fun toolUrl(tool: String, abi: String): String = toolsJson.getJSONObject(tool).getJSONObject("targets").getJSONObject(abi).getString("url")
+    private fun toolFile(tool: String, abi: String): String = toolsJson.getJSONObject(tool).getJSONObject("targets").getJSONObject(abi).getString("file")
+
+    private val toolsJson: JSONObject by lazy {
+        JSONObject(
+            context.assets.open("runtime-manifest.json").use { it.readBytes().toString(Charsets.UTF_8) },
+        ).getJSONObject("tools")
+    }
+
+    private data class ToolTarget(val file: String, val sha256: String, val url: String)
+}
