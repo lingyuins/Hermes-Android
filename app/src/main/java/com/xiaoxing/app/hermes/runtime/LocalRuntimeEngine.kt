@@ -72,10 +72,45 @@ class LocalRuntimeEngine(private val context: Context) {
                 File(layout.root, ".installed").writeText(manifest.runtimeVersion)
                 report(LocalPhase.WaitingModel, "安装完成")
             } catch (e: Exception) {
+                // 失败时保留缓存目录供下次复用；只清理解压中间产物 staging。
                 layout.staging.deleteRecursively()
                 throw e
             }
         }
+    }
+
+    /** 持久缓存目录：下载的归档按文件名存放，命中（存在且 SHA-256 匹配）则复用。 */
+    private fun cache(): File = File(layout.root, "cache").apply { mkdirs() }
+
+    /**
+     * 取一个归档到缓存并返回其文件。命中缓存（SHA-256 匹配）直接返回；否则下载并校验。
+     * 校验失败的缓存文件会被删除，避免坏文件被反复复用。
+     */
+    private fun fetch(name: String, url: String, sha256: String, expectedBytes: Long, progress: (Int) -> Unit = {}, report: (String) -> Unit): File {
+        val cached = File(cache(), name)
+        if (cached.isFile && sha256(cached).equals(sha256, ignoreCase = true)) {
+            report("复用缓存 $name")
+            return cached
+        }
+        cached.delete()
+        report("下载 $name")
+        download(url, cached, expectedBytes, progress)
+        if (!sha256(cached).equals(sha256, ignoreCase = true)) {
+            cached.delete()
+            throw RuntimeInstaller.ChecksumMismatch(abi(), "download", name)
+        }
+        return cached
+    }
+
+    private fun sha256(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(1 shl 16)
+            while (true) {
+                val n = input.read(buf); if (n < 0) break; digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     /** 写入 guest 配置：API server loopback + token（0600）。不含 provider key。 */
@@ -167,13 +202,14 @@ class LocalRuntimeEngine(private val context: Context) {
 
     private fun downloadUbuntuBase(abi: String, report: (LocalPhase, String) -> Unit) {
         val archive = manifest.ubuntu.archives.getValue(abi)
-        val dest = File(layout.staging, archive.file)
         report(LocalPhase.Downloading, "Ubuntu ${manifest.ubuntu.version} base（约 ${archive.bytes / 1024 / 1024} MB）")
-        download("${manifest.ubuntu.baseUrl}/${archive.file}", dest, archive.bytes) { pct ->
+        fetch(archive.file, "${manifest.ubuntu.baseUrl}/${archive.file}", archive.sha256, archive.bytes, { pct ->
             report(LocalPhase.Downloading, "Ubuntu base $pct%")
+        }) { msg ->
+            report(LocalPhase.Downloading, msg)
         }
         report(LocalPhase.Verifying, "Ubuntu base")
-        BufferedInputStream(dest.inputStream()).use {
+        BufferedInputStream(File(cache(), archive.file).inputStream()).use {
             RuntimeInstaller.verifySha256(abi, "ubuntu", archive.file, it, manifest)
         }
     }
@@ -181,18 +217,14 @@ class LocalRuntimeEngine(private val context: Context) {
     private fun extractProot(abi: String, report: (LocalPhase, String) -> Unit) {
         val debs = manifest.proot.debs.getValue(abi)
         report(LocalPhase.Downloading, "PRoot ${manifest.proot.version}")
-        for (deb in debs.all) {
+        val files = debs.all.map { deb ->
             val url = "${manifest.proot.debBaseUrl}/${debDir(deb.file)}/${deb.file}"
-            val file = File(layout.staging, deb.file)
-            download(url, file, -1) { }
-            BufferedInputStream(file.inputStream()).use {
-                RuntimeInstaller.verifySha256(abi, debKind(deb.file), deb.file, it, manifest)
-            }
+            fetch(deb.file, url, deb.sha256, -1) { msg -> report(LocalPhase.Downloading, msg) }
         }
         report(LocalPhase.Extracting, "PRoot")
         val dest = layout.proot.apply { deleteRecursively(); mkdirs() }
-        for (deb in debs.all) {
-            BufferedInputStream(File(layout.staging, deb.file).inputStream()).use {
+        for (file in files) {
+            BufferedInputStream(file.inputStream()).use {
                 ArchiveSupport.undeb(it, dest)
             }
         }
@@ -208,31 +240,20 @@ class LocalRuntimeEngine(private val context: Context) {
         File(layout.proot, "data/data/com.termux/files/usr/lib")
 
     private fun downloadTools(abi: String, report: (LocalPhase, String) -> Unit) {
-        // 最小工具集：uv（Python/依赖管理）+ git 由 ubuntu base 内 apt 安装改为：
-        // ubuntu base 不含 git；guest 安装脚本需要 git。用 uv standalone python 自带？
-        // 设计固定：只下载 uv + python standalone；git 通过 rootfs 内 apt 安装。
+        // 最小工具集：uv + python standalone；git 通过 rootfs 内 apt 安装。
         report(LocalPhase.Downloading, "Python/uv 工具链")
         val tools = manifest.toolsSection
-        for ((name, target) in tools) {
-            val file = File(layout.staging, target.file)
-            download("${target.url}/${target.file}", file, -1) { }
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
-                val buf = ByteArray(1 shl 16)
-                while (true) {
-                    val n = input.read(buf); if (n < 0) break; digest.update(buf, 0, n)
-                }
+        val files = tools.map { (name, target) ->
+            name to fetch(target.file, "${target.url}/${target.file}", target.sha256, -1) { msg ->
+                report(LocalPhase.Downloading, msg)
             }
-            val actual = digest.digest().joinToString("") { "%02x".format(it) }
-            check(actual.equals(target.sha256, ignoreCase = true)) { "SHA-256 mismatch: $name" }
         }
         report(LocalPhase.Extracting, "工具链")
         val dest = File(layout.staging, "tools").apply { mkdirs() }
-        for ((_, target) in tools) {
-            val file = File(layout.staging, target.file)
+        for ((_, file) in files) {
             val wrapper = when {
-                target.file.endsWith(".tar.gz") || target.file.endsWith(".tgz") -> ArchiveSupport.Wrapper.GZIP
-                target.file.endsWith(".tar.xz") -> ArchiveSupport.Wrapper.XZ
+                file.name.endsWith(".tar.gz") || file.name.endsWith(".tgz") -> ArchiveSupport.Wrapper.GZIP
+                file.name.endsWith(".tar.xz") -> ArchiveSupport.Wrapper.XZ
                 else -> ArchiveSupport.Wrapper.NONE
             }
             BufferedInputStream(file.inputStream()).use { ArchiveSupport.untar(it, dest, wrapper) }
@@ -240,10 +261,9 @@ class LocalRuntimeEngine(private val context: Context) {
     }
 
     private fun swapRootfs() {
-        // staging/ubuntu 已含解压好的 rootfs？不：ubuntu base 下载后是 tar.gz，需解压。
         val rootfsTarget = File(layout.staging, "rootfs")
         rootfsTarget.mkdirs()
-        val archive = File(layout.staging, manifest.ubuntu.archives.getValue(abi()).file)
+        val archive = File(cache(), manifest.ubuntu.archives.getValue(abi()).file)
         BufferedInputStream(archive.inputStream()).use {
             ArchiveSupport.untar(it, rootfsTarget, ArchiveSupport.Wrapper.GZIP)
         }
