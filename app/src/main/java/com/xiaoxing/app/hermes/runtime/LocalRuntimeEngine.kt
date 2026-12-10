@@ -250,6 +250,9 @@ class LocalRuntimeEngine(private val context: Context) {
         env["PROOT_LOADER"] = prootLoader().absolutePath
         // guest 内 /tmp 由 rootfs 提供；host 侧 proot 需要可写 tmp 做 ELF 加载。
         env["PROOT_TMP_DIR"] = layout.prootTmp().apply { mkdirs() }.absolutePath
+        // Android 11+ 内核 seccomp 拦截 faccessat2/fchmodat2，dpkg 权限检查与解压管道因此失败。
+        // 禁用 PRoot 的 seccomp 加速，改回 ptrace 模拟以支持新系统调用。
+        env["PROOT_NO_SECCOMP"] = "1"
         return env
     }
 
