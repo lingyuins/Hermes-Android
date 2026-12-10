@@ -70,6 +70,9 @@ class LocalRuntimeLayout(baseDir: File) {
     val pidFile: File = File(root, "gateway.pid")
     val markerValue: String = "xiaoxing-hermes-gateway"
 
+    /** host 侧 proot 的可写临时目录（ELF 加载）。 */
+    fun prootTmp(): File = File(root, "proot-tmp")
+
     fun installedMarker(): File = File(root, ".installed")
 
     fun ensureDirs() {

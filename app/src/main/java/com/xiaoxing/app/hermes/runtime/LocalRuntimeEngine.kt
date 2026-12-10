@@ -138,8 +138,7 @@ class LocalRuntimeEngine(private val context: Context) {
         File(layout.scripts, script).writeText(GuestScripts.runGateway())
         val argv = ProotLauncher.prootArgv(layout, proot, script)
         val builder = ProcessBuilder(argv)
-        builder.environment().putAll(ProotLauncher.env(token, layout.markerValue))
-        builder.environment()["LD_LIBRARY_PATH"] = prootLibDir().absolutePath
+        builder.environment().putAll(prootEnv(token))
         builder.redirectErrorStream(true)
         val log = File(layout.logs, "gateway.log")
         builder.redirectOutput(ProcessBuilder.Redirect.appendTo(log))
@@ -229,6 +228,7 @@ class LocalRuntimeEngine(private val context: Context) {
             }
         }
         prootBinary().setExecutable(true, true)
+        prootLoader().setExecutable(true, true)
     }
 
     /** PRoot 二进制：Termux deb 解出的路径含 Termux 前缀。 */
@@ -238,6 +238,20 @@ class LocalRuntimeEngine(private val context: Context) {
     /** PRoot 依赖库目录（libtalloc、libandroid-shmem）。 */
     private fun prootLibDir(): File =
         File(layout.proot, "data/data/com.termux/files/usr/lib")
+
+    /** PRoot loader：Termux proot 在非 Termux 前缀下必须用 PROOT_LOADER 显式指定。 */
+    private fun prootLoader(): File =
+        File(layout.proot, "data/data/com.termux/files/usr/libexec/proot/loader")
+
+    /** 注入 PRoot 进程的环境：身份/token + 动态库搜索路径 + loader + 可写 tmp。 */
+    private fun prootEnv(token: String): MutableMap<String, String> {
+        val env = ProotLauncher.env(token, layout.markerValue).toMutableMap()
+        env["LD_LIBRARY_PATH"] = prootLibDir().absolutePath
+        env["PROOT_LOADER"] = prootLoader().absolutePath
+        // guest 内 /tmp 由 rootfs 提供；host 侧 proot 需要可写 tmp 做 ELF 加载。
+        env["PROOT_TMP_DIR"] = layout.prootTmp().apply { mkdirs() }.absolutePath
+        return env
+    }
 
     private fun downloadTools(abi: String, report: (LocalPhase, String) -> Unit) {
         // 最小工具集：uv + python standalone；git 通过 rootfs 内 apt 安装。
@@ -282,8 +296,7 @@ class LocalRuntimeEngine(private val context: Context) {
         val proot = prootBinary()
         val argv = ProotLauncher.prootArgv(layout, proot, name)
         val builder = ProcessBuilder(argv)
-        builder.environment().putAll(ProotLauncher.env(token, layout.markerValue))
-        builder.environment()["LD_LIBRARY_PATH"] = prootLibDir().absolutePath
+        builder.environment().putAll(prootEnv(token))
         builder.redirectErrorStream(true)
         val process = builder.start()
         val output = process.inputStream.bufferedReader().readText()
