@@ -310,8 +310,9 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                 localStatus { it.advance(LocalPhase.Starting, "启动网关").appendLog("启动前台服务") }
                 withContext(Dispatchers.Main) { HermesRuntimeService.start(getApplication(), token) }
             } catch (cancel: CancellationException) { throw cancel }
-            catch (e: Exception) {
-                localStatus { it.fail(e.message ?: "安装失败").appendLog("失败：${e.message}") }
+            catch (t: Throwable) {
+                // NoClassDefFoundError 等 JVM Error 也要 fail-closed 到页面，不能让进程崩溃。
+                localStatus { it.fail(t.message ?: t.javaClass.simpleName).appendLog("失败：${t.javaClass.simpleName}: ${t.message}") }
             }
         }
     }
