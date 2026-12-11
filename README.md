@@ -26,13 +26,14 @@ APK：`app/build/outputs/apk/debug/app-debug.apk`。
 
 ## 连接远端 Hermes
 
-在设置的运行环境中添加服务根地址与 API Token。远端要求有效 HTTPS，保留 `/p/<profile>` 等路径前缀，不要在地址末尾添加 `/v1`。仅字面回环地址允许 HTTP。Token 与待确认提交使用 Android Keystore 加密保存；不跟随 HTTP 重定向。
+运行环境支持两种远端连接协议，添加环境时选择：
 
-服务器需启用官方 API Server：`API_SERVER_ENABLED=true`、`API_SERVER_KEY=<随机密钥>`。推荐仅绑定回环，经可信私网或 HTTPS 代理接入。API 拥有终端和工具权限，请勿暴露给不可信用户。
+- **API Server（默认）**：填写服务根地址与 API Token。远端要求有效 HTTPS，保留 `/p/<profile>` 等路径前缀，不要在地址末尾添加 `/v1`；仅字面回环地址允许 HTTP。服务器需启用官方 API Server：`API_SERVER_ENABLED=true`、`API_SERVER_KEY=<随机密钥>`。推荐仅绑定回环，经可信私网或 HTTPS 代理接入。API 拥有终端和工具权限，请勿暴露给不可信用户。
+- **Dashboard**：连接可访问的 Hermes Dashboard 根地址；使用 Bearer Token，或在连接页用账号密码登录。密码只用于当次登录，不保存；Dashboard 会话 Cookie 由 Android Keystore 加密保存。客户端使用 Dashboard REST 与 JSON-RPC WebSocket，认证票据和凭据不跟随重定向。
 
-先测试连接与认证，再创建或选择 API 会话。断网不代表任务已停止：使用恢复状态查询原 run。提交结果不确定时使用原幂等键确认提交，不生成另一份任务。服务端幂等记录有保留期限，过期或返回冲突时应人工核实，不能无限保证重放。不同环境的会话与运行身份隔离，不自动迁移本地笔记。
+两种模式均要求 HTTPS，只有字面回环地址允许 HTTP。会话历史、消息草稿和运行恢复状态按“连接环境 + Hermes Profile”隔离；聊天历史加密后保存在应用私有目录。切换服务器或 Profile 时不会混用身份或笔记，不会自动重放 Dashboard 的消息提交。Dashboard 提交结果不确定时，只能恢复原会话并核实服务端状态；API Server 的 Runs API 使用原幂等键确认，不创建第二个任务。断网不代表服务端任务已停止。
 
-模型选项、技能与定时任务从服务端刷新。接口不支持或权限不足会明确报告，不退回模拟数据。长期记忆管理、账号计费、语音、应用授权、设备配对、公开分享与手机推送没有在本次接入中实现；本地记忆笔记不会自动上传。
+模型选项、技能与定时任务从当前服务器刷新。接口不支持或权限不足会明确报告，不退回模拟数据。Dashboard 模式使用 WebSocket 处理实时聊天、审批和重连事件；API Server 模式继续使用 Runs API 与 SSE。长期记忆管理、账号计费、语音、应用授权、设备配对、公开分享与手机推送尚未接入；本地记忆笔记不会自动上传。
 
 ## 手机本机 Hermes
 
@@ -49,9 +50,9 @@ APK：`app/build/outputs/apk/debug/app-debug.apk`。
 - `MainActivity.kt`：COUI 主题、主导航、主页面、设置子页和编辑详情流程。
 - `AppViewModel.kt`：界面状态与串行持久化操作。
 - `data/Notebook.kt`：数据模型、存储接口、本地实现与检索。
-- `hermes/`：HTTP/SSE 协议、安全环境存储、运行状态、COUI 连接页面。
+- `hermes/`：API Server HTTP/SSE 与 Dashboard REST/WebSocket 协议、安全环境和会话 Cookie 存储、按环境/Profile 隔离的加密聊天历史与运行状态、COUI 连接页面。
 - `hermes/runtime/`：本机运行时：manifest 解析、下载/校验/解压（`RuntimeInstaller`、`ArchiveSupport`）、guest 脚本（`GuestScripts`）、PRoot 启动（`ProotLauncher`）、Android 引擎与前台服务（`LocalRuntimeEngine`、`HermesRuntimeService`）、状态机（`LocalRuntimeState`）。
 - `src/main/assets/runtime-manifest.json`：固定的运行时清单（版本、ABI、SHA-256、下载源）。
-- `src/androidTest`：设备上的内容新增、详情、删除和本机运行时页面回归检查。
+- `src/androidTest`：设备上的笔记、本机运行时、API Server 与 Dashboard/ViewModel 集成回归检查。
 
 COUI：<https://github.com/suqi8/coui>，Apache-2.0。

@@ -31,23 +31,35 @@ data class HermesState(
     val pending: Boolean = false, val models: List<RemoteRow> = emptyList(),
     val selectedModel: String = "", val selectedProvider: String = "", val approval: String? = null,
     val skills: List<RemoteRow> = emptyList(), val jobs: List<RemoteRow> = emptyList(), val error: String? = null,
+    val runtimeSessionId: String = "", val replayEpoch: String = "", val draft: String = "",
+    val profiles: List<String> = emptyList(), val segmentOffsets: Map<String, Int> = emptyMap(),
+    val streamTurn: String = "", val streamGap: Boolean = false,
+    val hasOlderMessages: Boolean = false, val hasMoreSessions: Boolean = false,
     val local: LocalRuntimeStatus = LocalRuntimeStatus())
 
 class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private val store = EnvironmentStore(app)
+    private val history = ChatHistoryStore(java.io.File(app.filesDir, "hermes-history"), store::encrypt, store::decrypt)
     private val engine = LocalRuntimeEngine(app)
     private var localJob: Job? = null
     private val mutable = MutableStateFlow(HermesState())
     val state = mutable.asStateFlow()
     private var generation = 0
     private var observer: Job? = null
-    private var streamApi: HermesApi? = null
+    private var operation: Job? = null
+    private var checkpoint: Job? = null
+    private var streamApi: RemoteConnection? = null
+    private var connection: RemoteConnection? = null
     private var pendingBody: JSONObject? = null
-    private var pendingKey: String = ""
+    private var pendingKey = ""
     private var sessionOffset = 0
+    private var messageOffset = 0
+    private var persistedMessages: List<RemoteRow>? = null
+    private var checkpointDirty = false
+    private var resuming = false
+    private val bufferedEvents = ArrayList<Pair<String, JSONObject>>()
     private fun change(block: (HermesState) -> HermesState) { mutable.update(block) }
     init {
-        // 订阅进程内全局服务状态：切换环境、Activity 重建后都能回到真实阶段。
         viewModelScope.launch {
             GatewayStatusStore.status.collect { status -> status?.let(::applyGatewayStatus) }
         }
@@ -58,28 +70,22 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             restore(active)
             val installed = engine.isInstalled()
             localStatus {
-                it.copy(
-                    phase = if (installed) LocalPhase.WaitingModel else LocalPhase.NotInstalled,
+                it.copy(phase = if (installed) LocalPhase.WaitingModel else LocalPhase.NotInstalled,
                     detail = if (installed) "本机运行时已安装" else "尚未安装本机运行时",
-                    runtimeVersion = if (installed) engine.installedVersion() else "",
-                )
+                    runtimeVersion = if (installed) engine.installedVersion() else "")
             }
             loadLocalLog()
             if (installed) GatewayStatusStore.status.value?.let(::applyGatewayStatus)
-            // 打开小星时恢复已安装的本机网关；未安装不自动启动。
             if (active?.local == true && installed) localStart()
         } catch (_: Exception) { change { it.copy(error = "无法读取安全配置，请重新配置环境") } }
     }
     private fun canonical(environment: Environment): Environment =
-        if (environment.local && environment.baseUrl != LOCAL_HERMES_BASE) {
-            environment.copy(baseUrl = LOCAL_HERMES_BASE)
-        } else environment
-    /** 读取本机 Token；Keystore 故障必须变成页面错误而不是崩溃。 */
+        if (environment.local) environment.copy(baseUrl = LOCAL_HERMES_BASE, protocol = ConnectionProtocol.API_SERVER, profile = "default")
+        else environment
     private fun localToken(environment: Environment): String? = try {
         store.token(environment.id)
-    } catch (t: Throwable) {
-        change { it.copy(error = "无法读取本机 Token：${t.message ?: t.javaClass.simpleName}") }
-        null
+    } catch (_: Throwable) {
+        change { it.copy(error = "无法读取本机 Token") }; null
     }
     private fun loadLocalLog() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -87,228 +93,504 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             localStatus { it.copy(log = log) }
         }
     }
+    private fun scope(environment: Environment) = ChatScope(environment.id, environment.profile)
     private fun restore(environment: Environment?) {
         pendingBody = null; pendingKey = ""
         if (environment == null) return
-        val saved = store.state(environment.id)
+        val saved = store.state(environment.id, environment.profile)
         pendingBody = saved.optJSONObject("pending")
         pendingKey = saved.optString("key")
-        change { it.copy(sessionId = saved.optString("session"), runId = saved.optString("run"),
-            runStatus = saved.optString("status"), pending = pendingBody != null,
-            output = saved.optString("output"), lastSeq = saved.optLong("seq", -1),
-            selectedModel = saved.optString("model"), selectedProvider = saved.optString("provider")) }
+        val session = saved.optString("session")
+        change { it.copy(sessionId = session, runtimeSessionId = saved.optString("runtimeSession"),
+            runId = saved.optString("run"), runStatus = saved.optString("status"), pending = pendingBody != null,
+            output = saved.optString("output"), lastSeq = saved.optLong("seq", -1), replayEpoch = saved.optString("epoch"),
+            draft = saved.optString("draft"), selectedModel = saved.optString("model"), selectedProvider = saved.optString("provider"),
+            streamTurn = saved.optString("turn"), streamGap = saved.optBoolean("gap"),
+            segmentOffsets = saved.optJSONObject("segments")?.let { offsets -> offsets.keys().asSequence().associateWith { offsets.getInt(it) } } ?: emptyMap(),
+            messages = if (session.isBlank()) emptyList() else history.load(scope(environment), session)) }
     }
     private fun persist() {
         val s = mutable.value
-        s.active?.let { store.state(it.id, JSONObject().put("session", s.sessionId).put("run", s.runId)
-            .put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey).put("output", s.output).put("seq", s.lastSeq)
-            .put("model", s.selectedModel).put("provider", s.selectedProvider)) }
+        s.active?.let { environment ->
+            store.state(environment.id, JSONObject().put("session", s.sessionId).put("runtimeSession", s.runtimeSessionId)
+                .put("run", s.runId).put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey)
+                .put("output", s.output).put("seq", s.lastSeq).put("epoch", s.replayEpoch).put("draft", s.draft)
+                .put("model", s.selectedModel).put("provider", s.selectedProvider)
+                .put("turn", s.streamTurn).put("gap", s.streamGap).put("segments", JSONObject(s.segmentOffsets)), environment.profile)
+            if (s.sessionId.isNotBlank() && s.messages !== persistedMessages) {
+                history.save(scope(environment), s.sessionId, s.messages)
+                persistedMessages = s.messages
+            }
+        }
     }
+    private fun persist(environment: Environment) {
+        val s = mutable.value
+        store.state(environment.id, JSONObject().put("session", s.sessionId).put("runtimeSession", s.runtimeSessionId)
+            .put("run", s.runId).put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey)
+            .put("output", s.output).put("seq", s.lastSeq).put("epoch", s.replayEpoch).put("draft", s.draft)
+            .put("model", s.selectedModel).put("provider", s.selectedProvider)
+            .put("turn", s.streamTurn).put("gap", s.streamGap).put("segments", JSONObject(s.segmentOffsets)), environment.profile)
+        if (s.sessionId.isNotBlank()) {
+            history.save(scope(environment), s.sessionId, s.messages)
+            persistedMessages = s.messages
+        }
+    }
+    private fun checkpointSoon() {
+        checkpointDirty = true
+        if (checkpoint?.isActive == true) return
+        checkpoint = viewModelScope.launch {
+            do {
+                checkpointDirty = false
+                delay(300)
+                try { persist() } catch (_: Exception) { change { it.copy(error = "无法保存会话恢复状态") } }
+            } while (checkpointDirty)
+        }
+    }
+    fun setDraft(text: String) { change { it.copy(draft = text) }; checkpointSoon() }
     fun clearError() = change { it.copy(error = null) }
-    private fun api(): HermesApi {
+    private fun newConnection(): RemoteConnection {
         val env = mutable.value.active ?: error("请先选择运行环境")
-        return HermesApi(env.baseUrl, store.token(env.id))
+        val epoch = generation
+        return RemoteConnection(env, store.token(env.id), store.cookies(env.id)) { cookies ->
+            if (epoch == generation) store.cookies(env.id, cookies)
+        }
     }
-    private fun action(block: suspend (HermesApi) -> Unit) {
+    private fun client(): RemoteConnection = connection ?: newConnection().also { connection = it }
+    private fun action(block: suspend (RemoteConnection) -> Unit) {
         if (mutable.value.busy) return
         val epoch = generation
         change { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
-            var client: HermesApi? = null
-            try { client = api(); block(client) }
+        operation = viewModelScope.launch {
+            try { block(client()) }
             catch (cancel: CancellationException) { throw cancel }
             catch (e: Exception) { if (epoch == generation) change { it.copy(error = e.message ?: "请求失败") } }
-            finally { client?.close(); if (epoch == generation) change { it.copy(busy = false) } }
+            finally { if (epoch == generation) change { it.copy(busy = false) } }
         }
     }
-    private suspend fun request(client: HermesApi, method: String, path: String, body: JSONObject? = null, key: String? = null) =
-        withContext(Dispatchers.IO) { client.request(method, "/" + path.trimStart('/'), body, key) }
-    fun saveEnvironment(id: String?, name: String, base: String, token: String, local: Boolean) {
+    private suspend fun request(client: RemoteConnection, method: String, path: String, body: JSONObject? = null, key: String? = null): JSONObject {
+        val epoch = generation
+        val result = withContext(Dispatchers.IO) { client.request(method, path, body, key) }
+        checkCurrent(epoch); return result
+    }
+    private suspend fun rpc(client: RemoteConnection, method: String, params: JSONObject = JSONObject()): JSONObject {
+        val epoch = generation
+        val result = withContext(Dispatchers.IO) { client.rpc(method, params) }
+        checkCurrent(epoch); return result
+    }
+    private fun checkCurrent(epoch: Int) { if (epoch != generation) throw CancellationException("Connection changed") }
+    fun saveEnvironment(id: String?, name: String, base: String, token: String, local: Boolean,
+        protocol: ConnectionProtocol = ConnectionProtocol.API_SERVER) {
         try {
             require(!mutable.value.busy) { "请等待当前操作完成" }
             require(name.isNotBlank()) { "请输入环境名称" }
-            if (local) {
-                require(store.environments().none { it.local && it.id != id }) { "只能配置一个托管本机实例，请编辑已有环境" }
-            }
-            // 本机托管实例不接受用户输入的 scheme/主机/端口/路径：强制 http://127.0.0.1:8642。
+            if (local) require(store.environments().none { it.local && it.id != id }) { "只能配置一个托管本机实例，请编辑已有环境" }
             val normalized = if (local) LOCAL_HERMES_BASE else HermesApi.normalizedBase(base)
-            val env = Environment(id ?: UUID.randomUUID().toString(), name.trim(), normalized, local)
-            val secret = token.ifBlank { if(id != null) store.token(id) else "" }
-            require(secret.isNotBlank()) { "请输入 API Token" }
+            val old = id?.let { key -> store.environments().find { it.id == key } }
+            val selectedProtocol = if (local) ConnectionProtocol.API_SERVER else protocol
+            require(old == null || old.baseUrl == normalized && old.protocol == selectedProtocol) {
+                "更换服务地址或协议请添加新环境，避免丢失原服务器任务身份"
+            }
+            val secret = token.ifBlank { if (id != null && old?.baseUrl == normalized && old.protocol == selectedProtocol) store.token(id) else "" }
+            require(selectedProtocol == ConnectionProtocol.DASHBOARD || secret.isNotBlank()) { "请输入 API Token" }
+            val env = Environment(id ?: UUID.randomUUID().toString(), name.trim(), normalized, local, selectedProtocol,
+                if (selectedProtocol == ConnectionProtocol.DASHBOARD) old?.profile ?: "default" else "default")
+            if (mutable.value.active?.id == id) { persist(); detach() }
             store.save(env, secret)
             change { it.copy(environments = store.environments().map(::canonical)) }
             select(env.id)
-        } catch(e: Exception) { change { it.copy(error = e.message ?: "保存环境失败") } }
+            if (mutable.value.active?.id != env.id) {
+                viewModelScope.launch {
+                    kotlinx.coroutines.delay(100)
+                    select(env.id)
+                }
+            }
+        } catch (e: Exception) { change { it.copy(error = e.message ?: "保存环境失败") } }
     }
     fun canSubmit(): Boolean = mutable.value.connected && !mutable.value.busy && RunPolicy.canSend(mutable.value.runStatus, mutable.value.pending)
+    private fun detach() {
+        generation++; checkpoint?.cancel(); operation?.cancel(); observer?.cancel()
+        streamApi?.close(); streamApi = null; connection?.close(); connection = null
+        bufferedEvents.clear(); resuming = false; sessionOffset = 0; messageOffset = 0; persistedMessages = null
+    }
     fun select(id: String?) {
-        if (mutable.value.busy) return
         try { persist() } catch (_: Exception) { change { it.copy(error = "无法保存当前任务状态，未切换环境") }; return }
-        observer?.cancel(); streamApi?.close(); generation++
+        val reconnect = mutable.value.connected
+        detach()
         store.activate(id)
         val environments = store.environments().map(::canonical)
-        mutable.value = HermesState(environments = environments, active = environments.find { it.id == id })
+        val local = mutable.value.local
+        mutable.value = HermesState(environments = environments, active = environments.find { it.id == id }, local = local)
         try { restore(mutable.value.active) } catch (_: Exception) { change { it.copy(error = "恢复环境失败") } }
         syncLocalRuntime()
         if (mutable.value.active?.local == true && engine.isInstalled()) localStart()
+        else if (reconnect && id != null) connect()
+    }
+    fun switchProfile(profile: String) {
+        val env = mutable.value.active ?: return
+        try {
+            require(env.protocol == ConnectionProtocol.DASHBOARD) { "只有 Dashboard 支持服务端 Profile" }
+            require(profile.trim() in mutable.value.profiles) { "请选择服务器返回的现有 Profile" }
+            persist(env); detach()
+            store.save(env.copy(profile = profile.trim()), store.token(env.id))
+            // select() calls persist() with new profile before switching, overwriting its saved draft.
+            // Read the saved state after select() to get the correct draft for the new profile.
+            select(env.id)
+            val saved = store.state(env.id, profile.trim())
+            change { it.copy(draft = saved.optString("draft")) }
+        } catch (e: Exception) { change { it.copy(error = e.message ?: "切换 Profile 失败") } }
     }
     fun remove(id: String) {
-        if(mutable.value.busy) return
-        if(mutable.value.active?.id == id) select(null)
-        store.remove(id); change { it.copy(environments = store.environments().map(::canonical)) }
+        try {
+            if (mutable.value.active?.id == id) select(null)
+            if (mutable.value.active?.id == id) return
+            store.remove(id); history.removeEnvironment(id)
+            change { it.copy(environments = store.environments().map(::canonical)) }
+        } catch (_: Exception) { change { it.copy(error = "移除环境失败") } }
     }
-    fun connect() = action { client ->
+    fun login(username: String, secret: String) = action { client ->
+        val dashboard = client.dashboard ?: error("请选择 Dashboard 环境")
+        require(username.isNotBlank() && secret.isNotEmpty()) { "请填写用户名和密码" }
+        withContext(Dispatchers.IO) { dashboard.passwordLogin(username.trim(), secret) }
+        connectClient(client)
+    }
+    fun connect() = action { connectClient(it) }
+    private suspend fun connectClient(client: RemoteConnection) {
         change { it.copy(connected = false, status = "正在验证服务…") }
-        val cap = request(client, "GET", "v1/capabilities")
-        require(cap.optString("platform") == "hermes-agent") { "此地址不是 Hermes API Server" }
-        val f = cap.optJSONObject("features") ?: JSONObject()
-        val features = f.keys().asSequence().filter { f.optBoolean(it) }.toSet()
-        val ready = request(client, "GET", "health/detailed")
-        change { it.copy(connected = true, features = features, status = "已认证 · 就绪状态：${ready.optString("status", "未知")}") }
-        if(cap.optJSONObject("endpoints")?.has("sessions") == true) loadSessions(client, false)
-        if(mutable.value.sessionId.isNotBlank()) loadMessages(client)
-        if(mutable.value.runId.isNotBlank()) { refreshRun(client); if(running()) observe() }
+        if (client.dashboard != null) {
+            val epoch = generation
+            withContext(Dispatchers.IO) {
+                client.dashboard.connect { type, envelope ->
+                    viewModelScope.launch { if (epoch == generation) dashboardEvent(type, envelope) }
+                }
+            }
+            checkCurrent(epoch)
+            val profileResult = request(client, "GET", "api/profiles")
+            val profileRows = profileResult.optJSONArray("profiles") ?: JSONArray()
+            val profiles = rows(profileRows) { row -> RemoteRow(row.optString("name"), row.optString("name")) }
+                .map { it.id }.filter { it.isNotBlank() }
+            require(mutable.value.active?.profile in profiles) { "Dashboard Profile 不存在或当前账号无权访问，请选择已有 Profile" }
+            change { it.copy(connected = true, profiles = profiles, features = setOf("run_submission", "run_stop"),
+                status = "Dashboard 已连接 · ${it.active?.profile}") }
+            loadSessions(client, false)
+            if (mutable.value.sessionId.isNotBlank()) resumeDashboard(client)
+        } else {
+            val cap = request(client, "GET", "v1/capabilities")
+            require(cap.optString("platform") == "hermes-agent") { "此地址不是 Hermes API Server；Dashboard 请使用对应连接类型" }
+            val f = cap.optJSONObject("features") ?: JSONObject()
+            val ready = request(client, "GET", "health/detailed")
+            change { it.copy(connected = true, features = f.keys().asSequence().filter { key -> f.optBoolean(key) }.toSet(),
+                status = "已认证 · 就绪状态：${ready.optString("status", "未知")}") }
+            if (cap.optJSONObject("endpoints")?.has("sessions") == true) loadSessions(client, false)
+            if (mutable.value.sessionId.isNotBlank()) loadMessages(client)
+            if (mutable.value.runId.isNotBlank()) { refreshRun(client); if (running()) observe() }
+        }
     }
-    private suspend fun loadSessions(client: HermesApi, more: Boolean) {
-        val offset = if(more) sessionOffset + 50 else 0
-        val result = request(client, "GET", "api/sessions?limit=50&offset=$offset&source=api_server")
-        val rows = rows(result.optJSONArray("data") ?: JSONArray()) { row -> RemoteRow(row.optString("id"), row.optString("title").ifBlank { row.optString("id") }, row.optString("source")) }
+    private suspend fun loadSessions(client: RemoteConnection, more: Boolean) {
+        val offset = if (more) sessionOffset + 50 else 0
+        val source = if (client.dashboard == null) "&source=api_server" else ""
+        val result = request(client, "GET", "api/sessions?limit=50&offset=$offset$source")
+        val data = result.optJSONArray("sessions") ?: result.optJSONArray("data") ?: JSONArray()
+        val list = rows(data) { row -> RemoteRow(row.optString("id", row.optString("session_id")),
+            row.optString("title").ifBlank { row.optString("id", row.optString("session_id")) }, row.optString("source")) }
         sessionOffset = offset
-        change { it.copy(sessions = if(more) (it.sessions + rows).distinctBy { r -> r.id } else rows) }
+        change { it.copy(sessions = if (more) (it.sessions + list).distinctBy { row -> row.id } else list,
+            hasMoreSessions = list.size == 50) }
     }
     fun sessions(more: Boolean = false) = action { loadSessions(it, more) }
+    private fun clearSession() {
+        messageOffset = 0
+        change { it.copy(messages = emptyList(), runtimeSessionId = "", runId = "", runStatus = "", output = "", lastSeq = -1,
+            replayEpoch = "", approval = null, events = emptyList(), hasOlderMessages = false, segmentOffsets = emptyMap(), streamTurn = "", streamGap = false) }
+    }
+    private suspend fun createSession(client: RemoteConnection, title: String) {
+        val result = if (client.dashboard != null) rpc(client, "session.create", JSONObject().put("source", "tui"))
+            else request(client, "POST", "api/sessions", JSONObject().put("title", title)).getJSONObject("session")
+        clearSession()
+        change { it.copy(sessionId = result.optString("stored_session_id").ifBlank { result.optString("session_id", result.optString("id")) },
+            runtimeSessionId = result.optString("session_id")) }
+        require(mutable.value.sessionId.isNotBlank()) { "服务未返回会话身份" }
+        persist()
+    }
     fun newSession() = action { client ->
         require(!mutable.value.pending && !running()) { "请先处理当前任务" }
-        val row = request(client, "POST", "api/sessions", JSONObject().put("title", "小星对话")).getJSONObject("session")
-        streamApi?.close(); observer?.cancelAndJoin()
-        change { it.copy(sessionId = row.getString("id"), messages = emptyList(), runId = "", runStatus = "", output = "", lastSeq = -1) }; persist(); loadSessions(client, false)
+        persist(); stopObserver(); createSession(client, "小星对话"); loadSessions(client, false)
     }
     fun openSession(id: String) = action { client ->
         require(!running() && !mutable.value.pending) { "请先处理当前任务" }
-        streamApi?.close(); observer?.cancelAndJoin()
-        change { it.copy(sessionId = id, runId = "", runStatus = "", output = "", lastSeq = -1) }; persist(); loadMessages(client)
+        persist(); stopObserver(); clearSession()
+        val env = mutable.value.active!!
+        change { it.copy(sessionId = id, messages = history.load(scope(env), id)) }
+        persist()
+        if (client.dashboard != null) resumeDashboard(client) else loadMessages(client)
     }
-    private suspend fun loadMessages(client: HermesApi) {
+    private suspend fun loadMessages(client: RemoteConnection, more: Boolean = false) {
         val id = mutable.value.sessionId
-        if(id.isEmpty()) return
-        val result = request(client, "GET", "api/sessions/${HermesApi.segment(id)}/messages?inline_images=false")
+        if (id.isBlank()) return
+        val offset = if (more) messageOffset else 0
+        var result = request(client, "GET", "api/sessions/${HermesApi.segment(id)}/messages?inline_images=false&limit=100&offset=$offset&order=latest")
+        // Legacy servers may ignore order/limit. Do not silently hide the rest of their history.
+        if (result.optJSONObject("pagination")?.optString("order") != "latest") {
+            result = request(client, "GET", "api/sessions/${HermesApi.segment(id)}/messages?inline_images=false")
+        }
+        if (id != mutable.value.sessionId) throw CancellationException("Session changed")
         val data = result.optJSONArray("messages") ?: result.optJSONArray("data") ?: JSONArray()
-        change { it.copy(messages = rows(data) { row -> RemoteRow(row.optString("id", UUID.randomUUID().toString()), row.optString("role"), contentText(row.opt("content"))) }) }
+        val total = result.optInt("total", -1)
+        val paging = result.optJSONObject("pagination")
+        val stableOffset = if (paging?.optString("order") == "latest" && total >= 0) (total - offset - data.length()).coerceAtLeast(0) else offset
+        val list = Transcript.rows(data, stableOffset)
+        messageOffset = offset + data.length()
+        change { it.copy(messages = if (more) mergeHistory(list, it.messages) else list,
+            hasOlderMessages = paging?.optString("order") == "latest" && (if (total >= 0) messageOffset < total else data.length() == 100)) }
+        persist()
     }
+    fun olderMessages() = action { client -> loadMessages(client, true) }
     fun running(): Boolean = RunPolicy.active(mutable.value.runStatus)
     fun send(text: String) = action { client ->
         require(mutable.value.connected) { "请先测试连接" }
-        require("run_submission" in mutable.value.features) { "此 Hermes 不支持 Runs API" }
+        require("run_submission" in mutable.value.features) { "此 Hermes 不支持提交任务" }
         require(RunPolicy.canSend(mutable.value.runStatus, pendingBody != null)) { "当前任务尚未确认，请恢复或停止" }
         require(text.isNotBlank()) { "消息不能为空" }
-        var sid = mutable.value.sessionId
-        if(sid.isBlank()) {
-            val row = request(client, "POST", "api/sessions", JSONObject().put("title", text.take(40))).getJSONObject("session")
-            sid = row.getString("id")
-            change { it.copy(sessionId = sid) }
-        }
-        val body = JSONObject().put("input", text).put("session_id", sid)
-        if(mutable.value.selectedModel.isNotBlank()) body.put("model", mutable.value.selectedModel).put("provider", mutable.value.selectedProvider)
+        if (mutable.value.sessionId.isBlank()) createSession(client, text.take(40))
+        val body = JSONObject().put("input", text).put("session_id", mutable.value.sessionId)
+        if (mutable.value.selectedModel.isNotBlank()) body.put("model", mutable.value.selectedModel).put("provider", mutable.value.selectedProvider)
         pendingBody = body; pendingKey = UUID.randomUUID().toString()
-        change { it.copy(pending = true, runId = "", runStatus = "submitting", output = "", lastSeq = -1, events = emptyList()) }
-        persist() // Durable before admission: never generate another key after an ambiguous timeout.
-        submit(client)
+        change { it.copy(pending = true, runId = "", runStatus = "submitting", output = "",
+            lastSeq = if (client.dashboard == null) -1 else it.lastSeq,
+            draft = "", events = emptyList(), segmentOffsets = emptyMap(), streamTurn = "", streamGap = false) }
+        persist()
+        if (client.dashboard != null) {
+            // Gateway prompt.submit has no durable idempotency key: never replay an ambiguous send.
+            val params = JSONObject().put("session_id", mutable.value.runtimeSessionId).put("text", text)
+            val result = rpc(client, "prompt.submit", params)
+            val status = result.optString("status")
+            if (status == "streaming" || status == "queued" || status == "steered" || status == "redirected") { pendingBody = null; pendingKey = "" }
+            change { it.copy(runStatus = if (status.isNotBlank()) status else it.runStatus, pending = pendingBody != null) }
+            persist()
+        } else submit(client)
     }
-    private suspend fun submit(client: HermesApi) {
+    private suspend fun submit(client: RemoteConnection) {
         val body = pendingBody ?: return
         val result = request(client, "POST", "v1/runs", body, pendingKey)
-        val run = result.getString("run_id")
         pendingBody = null
-        change { it.copy(runId = run, runStatus = result.optString("status", "running"), pending = false) }; persist()
-        observe()
+        change { it.copy(runId = result.getString("run_id"), runStatus = result.optString("status", "running"), pending = false) }
+        persist(); observe()
     }
     fun retrySubmission() = action { client ->
         require(pendingBody != null) { "没有待确认的提交" }
+        require(client.dashboard == null) { "Dashboard 无幂等重放保证，请恢复原会话核实，不会再次发送" }
         val cap = request(client, "GET", "v1/capabilities")
         require(cap.optString("platform") == "hermes-agent") { "此地址不是 Hermes API Server" }
         submit(client)
     }
+    private suspend fun stopObserver() { streamApi?.close(); observer?.cancelAndJoin(); observer = null; streamApi = null }
     fun recover() = action { client ->
-        require(mutable.value.runId.isNotBlank()) { "没有可恢复的任务" }
-        streamApi?.close(); observer?.cancelAndJoin()
-        refreshRun(client); if(running()) observe()
+        if (client.dashboard != null) {
+            if (!client.isDashboardConnected()) connectClient(client) else resumeDashboard(client)
+        } else {
+            require(mutable.value.runId.isNotBlank()) { "没有可恢复的任务" }
+            stopObserver(); refreshRun(client); if (running()) observe()
+        }
     }
-    private suspend fun refreshRun(client: HermesApi) {
+    private suspend fun refreshRun(client: RemoteConnection) {
         val result = request(client, "GET", "v1/runs/${HermesApi.segment(mutable.value.runId)}")
-        change { it.copy(runStatus = result.optString("status", "unknown"), output = result.optString("output", it.output), approval = result.optJSONObject("approval")?.toString()) }
-        persist()
-        if(!running()) loadMessages(client)
+        change { it.copy(runStatus = result.optString("status", "unknown"), output = result.optString("output", it.output),
+            approval = result.optJSONObject("approval")?.toString()) }
+        persist(); if (!running()) loadMessages(client)
     }
     private fun observe() {
         observer?.cancel(); streamApi?.close()
         val epoch = generation
         val runId = mutable.value.runId
         observer = viewModelScope.launch {
-            val client = api(); streamApi = client
-            try {
-                withContext(Dispatchers.IO) {
-                    client.stream(runId, lastSeq = mutable.value.lastSeq) { event, payload ->
-                        if(epoch == generation) {
-                            change { RunPolicy.applyEvent(it, event, payload) }
+            var failures = 0
+            while (epoch == generation && running()) {
+                val captured = newConnection(); streamApi = captured
+                try {
+                    val seq = mutable.value.lastSeq
+                    withContext(Dispatchers.IO) {
+                        captured.stream(runId, seq) { event, payload ->
+                            runBlocking(Dispatchers.Main) {
+                                if (epoch == generation && mutable.value.runId == runId) {
+                                    change { RunPolicy.applyEvent(it, event, payload) }; checkpointSoon()
+                                }
+                            }
                         }
                     }
-                }
-                if(epoch == generation) { persist(); refreshRun(client) }
-            } catch(cancel: CancellationException) { throw cancel }
-            catch(_: Exception) { if(epoch == generation) { persist(); change { it.copy(error = "事件连接已中断。任务可能仍在执行，请点恢复状态，勿重复发送。") } } }
-            finally { client.close(); if(streamApi === client) streamApi = null }
+                    checkCurrent(epoch); persist(); refreshRun(captured)
+                    if (!running()) break
+                    failures = 0
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) {
+                    checkCurrent(epoch); persist(); failures++
+                    change { it.copy(status = "事件连接中断，正在恢复原任务（$failures/5）") }
+                    if (failures >= 5) { change { it.copy(error = "无法恢复事件连接。任务可能仍在执行，请恢复原任务，勿重复发送。") }; break }
+                } finally { captured.close(); if (streamApi === captured) streamApi = null }
+                delay((1000L shl failures.coerceAtMost(4)).coerceAtMost(16_000L))
+            }
         }
+    }
+    private suspend fun resumeDashboard(client: RemoteConnection) {
+        if (mutable.value.sessionId.isBlank()) return
+        resuming = true; bufferedEvents.clear()
+        try {
+            val snapshot = rpc(client, "session.resume", JSONObject().put("session_id", mutable.value.sessionId)
+                .put("source", "tui").put("inline_images", false).put("defer_history", true))
+            val previous = mutable.value
+            val cursor = rpc(client, "session.events.since", JSONObject().put("session_id", snapshot.getString("session_id"))
+                .put("last_seen", previous.lastSeq).apply { if (previous.replayEpoch.isNotBlank()) put("replay_epoch", previous.replayEpoch) })
+            val sameEpoch = previous.replayEpoch.isNotBlank() && previous.replayEpoch == cursor.optString("epoch") && !cursor.optBoolean("truncated")
+            val inflight = snapshot.optJSONObject("inflight")
+            val streaming = snapshot.optBoolean("running") || inflight?.optBoolean("streaming") == true
+            if (streaming) { pendingBody = null; pendingKey = "" }
+            change { it.copy(runtimeSessionId = snapshot.getString("session_id"),
+                runStatus = if (streaming) "running" else if (it.pending) "unknown" else "completed", approval = null,
+                pending = if (streaming) false else it.pending,
+                output = if (sameEpoch) it.output else "", lastSeq = if (sameEpoch) it.lastSeq else -1,
+                segmentOffsets = if (sameEpoch) it.segmentOffsets else emptyMap()) }
+            val events = cursor.optJSONArray("events") ?: JSONArray()
+            for (i in 0 until events.length()) {
+                val event = events.getJSONObject(i)
+                val type = event.optString("type")
+                if (type == "message.start" || type == "message.complete" || type == "message.done") {
+                    pendingBody = null; pendingKey = ""
+                }
+                change { DashboardEvents.apply(it, type, event) }
+            }
+            if (!sameEpoch && (cursor.optBoolean("truncated") || events.length() == 0) && inflight != null) {
+                change { it.copy(output = inflight.optString("assistant")) }
+            }
+            change { it.copy(lastSeq = cursor.optLong("latest_seq", it.lastSeq), replayEpoch = cursor.optString("epoch")) }
+            loadMessages(client)
+            val open = cursor.optJSONArray("open_requests") ?: snapshot.optJSONArray("open_requests") ?: JSONArray()
+            for (i in 0 until open.length()) applyServerRequest(open.getJSONObject(i))
+            persist()
+        } finally {
+            resuming = false
+            val buffered = bufferedEvents.toList(); bufferedEvents.clear()
+            buffered.forEach { (type, payload) -> dashboardEvent(type, payload) }
+        }
+    }
+    private fun applyServerRequest(frame: JSONObject) {
+        if (frame.optString("method") != "approval") return
+        val params = frame.optJSONObject("params") ?: return
+        val sid = params.optString("session_id")
+        if (sid.isNotBlank() && sid != mutable.value.runtimeSessionId && sid != mutable.value.sessionId) return
+        change { it.copy(approval = DashboardEvents.approval(frame), runStatus = "waiting_for_approval") }
+    }
+    private fun dashboardEvent(type: String, envelope: JSONObject) {
+        if (resuming && type != "connection.closed") { bufferedEvents.add(type to envelope); return }
+        if (type == "connection.closed") {
+            change { it.copy(connected = false, status = "Dashboard 连接已断开，正在恢复") }
+            if (observer?.isActive != true) {
+                val epoch = generation
+                observer = viewModelScope.launch {
+                    for (attempt in 1..5) {
+                        delay((1000L shl (attempt - 1)).coerceAtMost(16_000L))
+                        if (epoch != generation) return@launch
+                        try { connectClient(client()); return@launch }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) {
+                            if (epoch == generation) change { it.copy(status = "Dashboard 恢复失败（$attempt/5）") }
+                        }
+                    }
+                    if (epoch == generation) change { it.copy(error = "Dashboard 连接无法恢复，请重新登录或连接。未重发原消息。") }
+                }
+            }
+            return
+        }
+        if (type == "server.request") applyServerRequest(envelope)
+        else {
+            val session = envelope.optString("session_id", envelope.optJSONObject("payload")?.optString("session_id").orEmpty())
+            if (session.isBlank() || session == mutable.value.runtimeSessionId || session == mutable.value.sessionId) {
+                if (type == "message.start" || type == "message.complete" || type == "message.done") {
+                    pendingBody = null; pendingKey = ""
+                }
+                change { DashboardEvents.apply(it, type, envelope) }
+            }
+        }
+        checkpointSoon()
+        if (type == "message.complete" || type == "message.done") {
+            val epoch = generation
+            viewModelScope.launch {
+                try { if (epoch == generation) loadMessages(client()) }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { if (epoch == generation) change { it.copy(error = "回复已收到，但历史同步失败，请刷新会话") } }
+            }
+        }
+    }
+    fun confirmDashboardOutcome() {
+        if (mutable.value.active?.protocol != ConnectionProtocol.DASHBOARD || mutable.value.runStatus != "unknown") return
+        pendingBody = null; pendingKey = ""
+        change { it.copy(pending = false, runStatus = "") }; persist()
     }
     fun stop() = action { client ->
         require("run_stop" in mutable.value.features) { "服务不支持停止" }
-        request(client, "POST", "v1/runs/${HermesApi.segment(mutable.value.runId)}/stop", JSONObject())
-        change { it.copy(runStatus = "stopping") }; persist(); refreshRun(client)
+        if (client.dashboard != null) {
+            rpc(client, "session.interrupt", JSONObject().put("session_id", mutable.value.runtimeSessionId))
+            resumeDashboard(client)
+        } else {
+            request(client, "POST", "v1/runs/${HermesApi.segment(mutable.value.runId)}/stop", JSONObject())
+            change { it.copy(runStatus = "stopping") }; persist(); refreshRun(client)
+        }
     }
     fun approve(choice: String) = action { client ->
         require(choice in setOf("once", "deny"))
         val approval = JSONObject(mutable.value.approval ?: error("没有待审批操作"))
-        val requestId = approval.getString("request_id")
-        request(client, "POST", "v1/runs/${HermesApi.segment(mutable.value.runId)}/approval", JSONObject().put("choice", choice).put("request_id", requestId))
-        change { it.copy(approval = null) }; refreshRun(client)
+        if (client.dashboard != null) {
+            withContext(Dispatchers.IO) { client.dashboard.respond(approval.getString("rpc_id"), JSONObject().put("choice", choice)) }
+        } else request(client, "POST", "v1/runs/${HermesApi.segment(mutable.value.runId)}/approval",
+            JSONObject().put("choice", choice).put("request_id", approval.getString("request_id")))
+        change { it.copy(approval = null, runStatus = "running") }; persist()
+        if (client.dashboard == null) refreshRun(client)
     }
     fun discover(kind: String) = action { client ->
-        when(kind) {
+        when (kind) {
             "skills" -> {
-                val result = request(client, "GET", "v1/skills")
-                change { it.copy(skills = rows(result.optJSONArray("data") ?: result.optJSONArray("items") ?: JSONArray()) { row -> RemoteRow(row.optString("name"), row.optString("name"), row.optString("description")) }) }
+                val result = request(client, "GET", if (client.dashboard != null) "api/skills" else "v1/skills")
+                val data = result.optJSONArray("skills") ?: result.optJSONArray("data") ?: result.optJSONArray("items") ?: JSONArray()
+                change { it.copy(skills = rows(data) { row -> RemoteRow(row.optString("name"), row.optString("name"), row.optString("description")) }) }
             }
             "jobs" -> loadJobs(client)
             "model" -> {
                 val result = request(client, "GET", "api/model/options")
                 val list = mutableListOf<RemoteRow>()
                 val providers = result.optJSONArray("providers") ?: JSONArray()
-                for(i in 0 until providers.length()) {
+                for (i in 0 until providers.length()) {
                     val p = providers.getJSONObject(i)
-                    if(p.has("authenticated") && !p.optBoolean("authenticated")) continue
+                    if (p.has("authenticated") && !p.optBoolean("authenticated")) continue
                     val provider = p.getString("slug")
                     val models = p.optJSONArray("models") ?: JSONArray()
-                    for(j in 0 until models.length()) {
+                    for (j in 0 until models.length()) {
                         val model = models.getString(j)
-                        if(model.isNotBlank()) list.add(RemoteRow(model, model, provider))
+                        if (model.isNotBlank()) list.add(RemoteRow(model, model, provider))
                     }
                 }
                 change { it.copy(models = list) }
             }
         }
     }
-    fun chooseModel(model: String, provider: String) { change { it.copy(selectedModel = model, selectedProvider = provider) }; persist() }
-    private suspend fun loadJobs(client: HermesApi) {
-        val result = request(client, "GET", "api/jobs?include_disabled=true")
-        change { it.copy(jobs = rows(result.optJSONArray("jobs") ?: JSONArray()) { row -> RemoteRow(row.getString("id"), row.optString("name"), "${row.optString("schedule_display")}\n${row.optString("prompt")}\n状态：${row.optString("last_status")}\n下次：${row.optString("next_run_at")}", row.optBoolean("enabled")) }) }
+    fun chooseModel(model: String, provider: String) = action { client ->
+        if (client.dashboard != null) request(client, "POST", "api/model/set",
+            JSONObject().put("scope", "profile").put("provider", provider).put("model", model))
+        change { it.copy(selectedModel = model, selectedProvider = provider) }; persist()
+    }
+    private suspend fun loadJobs(client: RemoteConnection) {
+        val result = request(client, "GET", if (client.dashboard != null) "api/cron/jobs" else "api/jobs?include_disabled=true")
+        change { it.copy(jobs = rows(result.optJSONArray("jobs") ?: JSONArray()) { row -> RemoteRow(row.getString("id"), row.optString("name"),
+            "${row.optString("schedule_display")}\n${row.optString("prompt")}\n状态：${row.optString("last_status")}\n下次：${row.optString("next_run_at")}", row.optBoolean("enabled")) }) }
     }
     fun jobAction(id: String, operation: String) = action { client ->
         require(operation in setOf("pause", "resume", "run", "delete"))
-        request(client, if(operation == "delete") "DELETE" else "POST", "api/jobs/${HermesApi.segment(id)}" + if(operation == "delete") "" else "/$operation", if(operation == "delete") null else JSONObject())
+        val root = if (client.dashboard != null) "api/cron/jobs" else "api/jobs"
+        val verb = if (operation == "run" && client.dashboard != null) "trigger" else operation
+        request(client, if (operation == "delete") "DELETE" else "POST", "$root/${HermesApi.segment(id)}" +
+            if (operation == "delete") "" else "/$verb", if (operation == "delete") null else JSONObject())
         loadJobs(client)
     }
     fun createJob(name: String, schedule: String, prompt: String) = action { client ->
         require(name.isNotBlank() && schedule.isNotBlank() && prompt.isNotBlank()) { "请填写名称、时间表达式和任务" }
-        request(client, "POST", "api/jobs", JSONObject().put("name", name).put("schedule", schedule).put("prompt", prompt).put("deliver", "local"))
+        request(client, "POST", if (client.dashboard != null) "api/cron/jobs" else "api/jobs",
+            JSONObject().put("name", name).put("schedule", schedule).put("prompt", prompt).put("deliver", "local"))
         loadJobs(client)
     }
 
@@ -442,12 +724,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        observer?.cancel(); streamApi?.close(); localJob?.cancel()
+        detach(); localJob?.cancel()
     }
 }
 private fun rows(array: JSONArray, convert: (JSONObject) -> RemoteRow): List<RemoteRow> = List(array.length()) { convert(array.getJSONObject(it)) }
-private fun contentText(value: Any?): String = when(value) {
-    is String -> value
-    is JSONArray -> (0 until value.length()).joinToString("\n") { value.optJSONObject(it)?.optString("text").orEmpty() }
-    else -> ""
-}

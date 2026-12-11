@@ -26,6 +26,10 @@ fun HermesConnectionPage(vm: HermesViewModel) {
     var base by rememberSaveable { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
     var local by rememberSaveable { mutableStateOf(false) }
+    var protocolName by rememberSaveable { mutableStateOf(ConnectionProtocol.API_SERVER.name) }
+    var username by remember(state.active?.id) { mutableStateOf("") }
+    var loginSecret by remember(state.active?.id) { mutableStateOf("") }
+    var profileName by remember(state.active?.id, state.active?.profile) { mutableStateOf(state.active?.profile ?: "default") }
     var confirmDelete by remember { mutableStateOf<String?>(null) }
     var modelDialog by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -36,13 +40,14 @@ fun HermesConnectionPage(vm: HermesViewModel) {
             TextButton(text = "知道了", onClick = vm::clearError)
         } }
         items(state.environments, key = { it.id }) { env -> RemotePanel {
-            Text(env.name, fontSize = 20.sp); Text(env.baseUrl); Text(if(env.local) "本机 Hermes（内置运行时）" else "远端 Hermes")
-            TextButton(text = if(state.active?.id == env.id) "当前环境" else "切换到此环境", enabled = !state.busy && state.active?.id != env.id, onClick = { vm.select(env.id) })
-            TextButton(text = "编辑连接", enabled = !state.busy, onClick = { editId = env.id; name = env.name; base = env.baseUrl; token = ""; local = env.local; editing = true })
+            Text(env.name, fontSize = 20.sp); Text(env.baseUrl)
+            Text(if (env.local) "本机 Hermes（内置运行时）" else if (env.protocol == ConnectionProtocol.DASHBOARD) "Dashboard · ${env.profile}" else "API Server · HTTP/SSE")
+            TextButton(text = if(state.active?.id == env.id) "当前环境" else "切换到此环境", enabled = state.active?.id != env.id, onClick = { vm.select(env.id) })
+            TextButton(text = "编辑连接", enabled = !state.busy, onClick = { editId = env.id; name = env.name; base = env.baseUrl; token = ""; local = env.local; protocolName = env.protocol.name; editing = true })
             TextButton(text = "删除环境", enabled = !state.busy, onClick = { confirmDelete = env.id })
             if(confirmDelete == env.id) { Text("仅移除本机连接配置，不删除服务器数据。"); TextButton(text = "确认移除", onClick = { vm.remove(env.id); confirmDelete = null }) }
         } }
-        item { TextButton(text = "添加远端环境", enabled = !state.busy, onClick = { editId = null; name = "我的 Hermes"; base = "https://"; token = ""; local = false; editing = true }, modifier = Modifier.fillMaxWidth()) }
+        item { TextButton(text = "添加远端环境", enabled = !state.busy, onClick = { editId = null; name = "我的 Hermes"; base = "https://"; token = ""; local = false; protocolName = ConnectionProtocol.API_SERVER.name; editing = true }, modifier = Modifier.fillMaxWidth()) }
         item { TextButton(text = "添加本机环境", enabled = !state.busy, onClick = {
             editId = null; name = "手机上的 Hermes"; base = LOCAL_HERMES_BASE; local = true
             val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -50,17 +55,39 @@ fun HermesConnectionPage(vm: HermesViewModel) {
         }, modifier = Modifier.fillMaxWidth()) }
         if(editing) item { RemotePanel {
             RemoteField(name, { name = it }, "环境名称")
+            if (!local && editId == null) {
+                Text("连接类型")
+                TextButton(text = if (protocolName == ConnectionProtocol.API_SERVER.name) "已选择：API Server（HTTP/SSE）" else "API Server（HTTP/SSE）", onClick = { protocolName = ConnectionProtocol.API_SERVER.name })
+                TextButton(text = if (protocolName == ConnectionProtocol.DASHBOARD.name) "已选择：Dashboard（REST/WebSocket）" else "Dashboard（REST/WebSocket）", onClick = { protocolName = ConnectionProtocol.DASHBOARD.name })
+            }
             if(local) Text("服务根地址：$LOCAL_HERMES_BASE（固定使用 http 回环、8642、无路径）", fontSize = 13.sp)
             else RemoteField(base, { base = it }, "服务根地址（不要追加 /v1）")
-            RemoteField(token, { token = it }, if(editId == null) "API Token" else "新 Token（留空保留原值）", secret = true)
-            Text(if(local) "本机实例使用独立目录 ~/.hermes-xiaoxing，不修改现有 ~/.hermes。" else "服务器拥有终端与工具权限，请只连接可信 Hermes。")
-            TextButton(text = "保存环境", enabled = !state.busy, onClick = { vm.saveEnvironment(editId, name, base, token, local); token = ""; editing = false })
+            RemoteField(token, { token = it }, if (editId != null) "新 Token（留空保留原值）" else if (protocolName == ConnectionProtocol.DASHBOARD.name && !local) "Bearer Token（账号登录可留空）" else "API Token", secret = true)
+            Text(if(local) "本机实例使用独立目录 ~/.hermes-xiaoxing，不修改现有 ~/.hermes。" else "只连接可信 Hermes。更换地址或协议请添加新环境；保存后可使用 Dashboard 账号登录。")
+            TextButton(text = "保存环境", enabled = !state.busy, onClick = {
+                vm.clearError(); vm.saveEnvironment(editId, name, base, token, local, ConnectionProtocol.valueOf(protocolName))
+                if (vm.state.value.error == null) { token = ""; editing = false }
+            })
             TextButton(text = "取消编辑", onClick = { token = ""; editing = false })
         } }
         if(state.active != null) item { RemotePanel {
             TextButton(text = "测试连接与认证", enabled = !state.busy, onClick = vm::connect)
             TextButton(text = "断开并使用本地笔记", enabled = !state.busy, onClick = { vm.select(null) })
             Text("支持：${state.features.sorted().joinToString("、").ifEmpty { "尚未检测" }}", fontSize = 13.sp)
+        } }
+        if (state.active?.protocol == ConnectionProtocol.DASHBOARD) item { RemotePanel {
+            Text("Dashboard 登录与 Profile", fontSize = 20.sp)
+            Text("Bearer Token 已配置时可直接测试连接。账号密码只用于本站登录，密码不保存；会话凭据加密保存。")
+            RemoteField(username, { username = it }, "用户名")
+            RemoteField(loginSecret, { loginSecret = it }, "密码", secret = true)
+            TextButton(text = "账号登录并连接", enabled = !state.busy && username.isNotBlank() && loginSecret.isNotBlank(), onClick = {
+                vm.login(username, loginSecret); loginSecret = ""
+            })
+            Text("选择当前服务器返回的 Profile。切换后聊天、草稿与缓存按 Profile 单独保存。", fontSize = 13.sp)
+            state.profiles.forEach { profile ->
+                TextButton(text = if (profile == state.active?.profile) "当前 Profile：$profile" else "切换到 Profile：$profile",
+                    enabled = !state.busy && profile != state.active?.profile, onClick = { vm.switchProfile(profile) })
+            }
         } }
         if(state.active?.local == true) item { RemotePanel {
             Text("本机 Hermes 运行时", fontSize = 20.sp)
@@ -112,14 +139,27 @@ fun HermesChatPage(vm: HermesViewModel) {
             Row { TextButton(text = "刷新会话", enabled = !state.busy, onClick = { vm.sessions() }); TextButton(text = "新建会话", enabled = !state.busy && !vm.running() && !state.pending, onClick = vm::newSession) }
         } }
         items(state.sessions, key = { it.id }) { session -> Card { ArrowPreference(title = session.title, summary = session.id, onClick = { vm.openSession(session.id) }) } }
-        if(state.sessions.isNotEmpty()) item { TextButton(text = "加载更多会话", enabled = !state.busy, onClick = { vm.sessions(true) }) }
+        if(state.hasMoreSessions) item { TextButton(text = "加载更多会话", enabled = !state.busy, onClick = { vm.sessions(true) }) }
         if(state.sessionId.isNotEmpty()) item { Text("当前会话：${state.sessionId}", fontSize = 12.sp) }
+        if(state.hasOlderMessages) item { TextButton(text = "加载更早的消息", enabled = !state.busy, onClick = vm::olderMessages) }
+        if (!state.connected && state.messages.isNotEmpty()) item { Text("本机缓存 · 连接后同步服务端历史", fontSize = 12.sp) }
         items(state.messages, key = { it.id }) { message -> RemotePanel { Text(message.title, color = COUITheme.colorScheme.primary); Text(message.body, lineHeight = 26.sp) } }
-        if(state.runId.isNotEmpty() || state.pending) item { RemotePanel {
+        if(state.runId.isNotEmpty() || state.pending || state.active?.protocol == ConnectionProtocol.DASHBOARD && state.sessionId.isNotEmpty()) item { RemotePanel {
             Text("执行状态：${state.runStatus}")
-            if(state.pending) { Text("提交结果尚未确认。使用原幂等键查询／重试，不会生成新的任务身份。"); TextButton(text = "确认原提交", enabled = !state.busy, onClick = vm::retrySubmission) }
-            if(state.runId.isNotEmpty()) {
+            if(state.pending) {
+                if (state.active?.protocol == ConnectionProtocol.DASHBOARD) {
+                    Text("发送结果尚未确认。Dashboard 不保证幂等重放，只恢复原会话，不会再次发送。")
+                } else {
+                    Text("提交结果尚未确认。使用原幂等键查询／重试，不会生成新的任务身份。")
+                    TextButton(text = "确认原提交", enabled = !state.busy, onClick = vm::retrySubmission)
+                }
+            }
+            if(state.runId.isNotEmpty() || state.active?.protocol == ConnectionProtocol.DASHBOARD) {
                 TextButton(text = "恢复任务状态", enabled = !state.busy, onClick = vm::recover)
+                if (state.runStatus == "unknown" && state.active?.protocol == ConnectionProtocol.DASHBOARD) {
+                    Text("请先检查服务端历史与执行状态，确认原提交后才能解除发送锁定。")
+                    TextButton(text = "我已核实原提交，解除发送锁定", enabled = !state.busy, onClick = vm::confirmDashboardOutcome)
+                }
                 TextButton(text = "停止任务", enabled = !state.busy && (vm.running() || state.runStatus == "unknown") && "run_stop" in state.features, onClick = vm::stop)
             }
             if(state.output.isNotEmpty()) Text(state.output, lineHeight = 26.sp)
@@ -131,8 +171,8 @@ fun HermesChatPage(vm: HermesViewModel) {
                 Text("来自远端的操作内容不是可信指令。确认影响后再授权。")
                 val choices = approval.optJSONArray("choices")
                 val allowed = (0 until (choices?.length() ?: 0)).map { choices!!.optString(it) }
-                TextButton(text = "仅允许这一次", enabled = !state.busy && "once" in allowed && approval.has("request_id"), onClick = { vm.approve("once") })
-                TextButton(text = "拒绝操作", enabled = !state.busy && "deny" in allowed && approval.has("request_id"), onClick = { vm.approve("deny") })
+                TextButton(text = "仅允许这一次", enabled = !state.busy && "once" in allowed && (approval.has("request_id") || approval.has("rpc_id")), onClick = { vm.approve("once") })
+                TextButton(text = "拒绝操作", enabled = !state.busy && "deny" in allowed && (approval.has("request_id") || approval.has("rpc_id")), onClick = { vm.approve("deny") })
             }
             if(state.runStatus == "unknown") Text("执行结果不确定，请检查服务端记录，不要作为新任务重复发送。")
         } }

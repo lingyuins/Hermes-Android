@@ -146,13 +146,15 @@ private fun AppContent(vm: AppViewModel) {
             if (route.isEmpty() && editing == null && detail == null) Column(Modifier.imePadding()) {
                 Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { picker.launch(arrayOf("text/plain", "text/markdown")) }) { Text("+", fontSize = 26.sp) }
-                    Field(input, { input = it }, when(tab) {
+                    Field(if (tab == Tab.CHAT && remote.active != null) remote.draft else input,
+                        { if (tab == Tab.CHAT && remote.active != null) hermes.setDraft(it) else input = it }, when(tab) {
                         Tab.CHAT -> "和小星说点什么…"; Tab.TODAY -> "添加今天的安排…"
                         Tab.MEMORY -> "记住一件小事…"; Tab.IDEA -> "想到什么，随手记…"
                     }, Modifier.weight(1f))
                     IconButton(onClick = {
-                        if (input.isNotBlank() && ready && (tab != Tab.CHAT || remote.active == null || hermes.canSubmit())) {
-                            if(tab == Tab.CHAT && remote.active != null) hermes.send(input.trim())
+                        val text = if (tab == Tab.CHAT && remote.active != null) remote.draft else input
+                        if (text.isNotBlank() && ready && (tab != Tab.CHAT || remote.active == null || hermes.canSubmit())) {
+                            if(tab == Tab.CHAT && remote.active != null) hermes.send(text.trim())
                             else {
                                 val kind = when(tab) { Tab.CHAT -> NoteKind.MESSAGE; Tab.TODAY -> NoteKind.TASK; Tab.MEMORY -> NoteKind.MEMORY; Tab.IDEA -> NoteKind.IDEA }
                                 vm.save(Note(kind = kind, title = input.trim()))
