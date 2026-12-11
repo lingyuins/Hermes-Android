@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "runtimeVersion": "hermes-v1.0.0-ubuntu24.04-proot5.1.107.104",
+  "runtimeVersion": "hermes-v1.0.0-ubuntu24.04-proot5.1.107.105",
   "hermes": {
     "version": "1.0.0",
     "commit": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
     "repository": "https://github.com/NousResearch/hermes-agent.git",
     "installScriptSha256": "834210f073bf44b46d7831cb909287a5582de9dcad322c76e8fd7a70339faa39",
-    "pmLockSha256": "992c874b1d3993e8a4343a2b9fb2b109022cd89a3c9b33fc084514e3288a6163"
+    "pmLockSha256": "75fe56d9639e2bc5fdb5669560a1201b28ed3f86e8df389130f6c7273801aa89"
   },
   "ubuntu": {
     "version": "24.04.5",

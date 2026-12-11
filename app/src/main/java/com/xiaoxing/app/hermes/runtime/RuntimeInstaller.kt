@@ -37,16 +37,27 @@ object RuntimeInstaller {
         if (free < need) throw InsufficientSpace(need, free)
     }
 
+    /** Activate a complete staged rootfs but retain the previous tree until the caller commits. */
     fun atomicSwap(staging: File, active: File, backup: File) {
         require(staging.isDirectory) { "staging is not a directory" }
-        if (backup.exists()) backup.deleteRecursively()
-        if (active.exists()) {
-            check(active.renameTo(backup)) { "cannot move active to backup" }
-        }
+        if (backup.exists()) check(backup.deleteRecursively()) { "cannot clear stale backup" }
+        if (active.exists()) check(active.renameTo(backup)) { "cannot move active to backup" }
         if (!staging.renameTo(active)) {
-            if (backup.exists()) backup.renameTo(active)
+            if (backup.exists()) check(backup.renameTo(active)) { "cannot restore active rootfs" }
             throw IllegalStateException("cannot activate staging")
         }
+    }
+
+    /** Finalize a successful installation after its marker has been durably written. */
+    fun commitSwap(backup: File) {
+        // A leftover backup is safe; never roll back a committed rootfs because cleanup failed.
         backup.deleteRecursively()
+    }
+
+    /** Restore the previously active tree after installation or validation fails. */
+    fun rollbackSwap(active: File, backup: File) {
+        if (!backup.exists()) return
+        if (active.exists()) check(active.deleteRecursively()) { "cannot remove failed rootfs" }
+        check(backup.renameTo(active)) { "cannot restore previous rootfs" }
     }
 }

@@ -50,4 +50,28 @@ class ArchiveSupportTest {
         assertFalse(ArchiveSupport.isWindowsAbs("dir/file"))
         assertFalse(ArchiveSupport.isWindowsAbs("a:b"))
     }
+    @Test
+    fun copiesTarHardLinksWhenHostFilesystemCannotCreateThem() {
+        val bytes = ByteArrayOutputStream()
+        TarArchiveOutputStream(bytes).use { tar ->
+            val source = TarArchiveEntry("bin/tool").apply {
+                size = 4
+                mode = 0b111_101_101
+            }
+            tar.putArchiveEntry(source)
+            tar.write("tool".toByteArray())
+            tar.closeArchiveEntry()
+            val hardLink = TarArchiveEntry("usr/bin/tool", org.apache.commons.compress.archivers.tar.TarConstants.LF_LINK).apply {
+                linkName = "bin/tool"
+            }
+            tar.putArchiveEntry(hardLink)
+            tar.closeArchiveEntry()
+        }
+        val dest = Files.createTempDirectory("untar-hardlinks").toFile()
+
+        ArchiveSupport.untar(ByteArrayInputStream(bytes.toByteArray()), dest)
+
+        assertEquals("tool", File(dest, "usr/bin/tool").readText())
+        assertTrue(File(dest, "usr/bin/tool").canExecute())
+    }
 }

@@ -10,11 +10,18 @@ data class ProotAbi(val proot: ProotDeb, val libtalloc: ProotDeb, val libandroid
 data class UbuntuSpec(val version: String, val baseUrl: String, val archives: Map<String, RuntimeArchive>)
 data class ProotSpec(val version: String, val debBaseUrl: String, val debs: Map<String, ProotAbi>)
 data class HermesSpec(val version: String, val commit: String, val installScriptSha256: String = "", val pmLockSha256: String = "")
+data class PrebuiltRootfsSpec(val baseUrl: String, val releaseTag: String, val archives: Map<String, RuntimeArchive>) {
+    fun url(abi: String): String {
+        val archive = archives[abi] ?: throw IllegalArgumentException("prebuilt rootfs missing for $abi")
+        return "${baseUrl.trimEnd('/')}/${releaseTag}/${archive.file}"
+    }
+}
 data class RuntimeManifest(
     val runtimeVersion: String,
     val hermes: HermesSpec,
     val ubuntu: UbuntuSpec,
     val proot: ProotSpec,
+    val prebuiltRootfs: PrebuiltRootfsSpec? = null,
 ) {
     companion object {
         const val SUPPORTED_SCHEMA = 1
@@ -53,6 +60,18 @@ data class RuntimeManifest(
                     debBaseUrl = proot.getString("debBaseUrl"),
                     debs = parseDebs(proot.getJSONObject("debs")),
                 ),
+                prebuiltRootfs = json.optJSONObject("prebuiltRootfs")?.let { rootfs ->
+                    val baseUrl = rootfs.getString("baseUrl")
+                    val url = java.net.URI(baseUrl)
+                    require(url.scheme == "https" && url.host == "github.com" && url.rawUserInfo == null &&
+                        url.rawQuery == null && url.rawFragment == null &&
+                        Regex("^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download$").matches(url.rawPath.orEmpty())) {
+                        "prebuilt rootfs baseUrl must be a GitHub repository release download URL"
+                    }
+                    val releaseTag = rootfs.getString("releaseTag")
+                    require(releaseTag.matches(Regex("[A-Za-z0-9._-]+"))) { "prebuilt rootfs releaseTag is invalid" }
+                    PrebuiltRootfsSpec(baseUrl, releaseTag, parseArchives(rootfs.getJSONObject("archives")))
+                },
             )
         }
 
@@ -62,11 +81,9 @@ data class RuntimeManifest(
                 val entry = node.getJSONObject(abi)
                 val sha256 = entry.getString("sha256")
                 require(SHA256.matches(sha256)) { "archive $abi sha256 is invalid" }
-                out[abi] = RuntimeArchive(
-                    file = entry.getString("file"),
-                    sha256 = sha256,
-                    bytes = entry.optLong("bytes", -1),
-                )
+                val file = entry.getString("file")
+                require(file.matches(Regex("[A-Za-z0-9._-]+"))) { "archive $abi file is invalid" }
+                out[abi] = RuntimeArchive(file, sha256, entry.optLong("bytes", -1))
             }
             return out
         }

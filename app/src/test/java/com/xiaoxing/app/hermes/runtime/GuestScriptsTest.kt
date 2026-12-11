@@ -1,29 +1,72 @@
 package com.xiaoxing.app.hermes.runtime
 
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.file.Files
 
 class GuestScriptsTest {
-    private val manifest = RuntimeManifest(
-        runtimeVersion = "test",
-        hermes = HermesSpec(version = "1.0.0", commit = "abc123", pmLockSha256 = "0".repeat(64)),
-        ubuntu = UbuntuSpec("24.04", "https://x", emptyMap()),
-        proot = ProotSpec("5", "https://x", emptyMap()),
-    )
-
     @Test
-    fun installScriptPinsCommitAndVerifiesLock() {
-        val script = GuestScripts.installHermes(manifest)
-        assertTrue(script.contains("git checkout --detach abc123"))
-        assertTrue(script.contains("sha256sum -c"))
-        assertTrue(script.contains("uv sync --locked --frozen"))
-        assertTrue(script.contains("set -eu"))
+    fun gatewayExecutesInstalledHermesWithoutPackageManagerOrDependencySync() {
+        val script = GuestScripts.runGateway()
+        assertTrue(script.contains("exec /opt/hermes/.venv/bin/hermes gateway run --replace"))
+        assertTrue(script.contains("HERMES_HOME=/home/xiaoxing"))
+        assertTrue(script.contains("UV_LINK_MODE=copy"))
+        assertFalse(script.contains("apt-get"))
+        assertFalse(script.contains("dpkg"))
+        assertFalse(script.contains("uv sync"))
     }
 
     @Test
-    fun runGatewayUsesUvAndReplace() {
-        val script = GuestScripts.runGateway()
-        assertTrue(script.contains("uv run hermes gateway run --replace"))
-        assertTrue(script.contains("HERMES_HOME=/home/xiaoxing"))
+    fun extractsAndValidatesACompletePrebuiltRootfs() {
+        val archive = rootfsArchive(includeHermes = true)
+        val root = Files.createTempDirectory("prebuilt-rootfs").toFile()
+        try {
+            RuntimeRootfsInstaller.extract(ByteArrayInputStream(archive.toByteArray()), root)
+            assertTrue(File(root, "opt/hermes/pyproject.toml").isFile)
+            assertTrue(File(root, "opt/hermes/.venv/bin/hermes").canExecute())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsRootfsWithoutInstalledHermesBeforeActivation() {
+        val archive = rootfsArchive(includeHermes = false)
+        val root = Files.createTempDirectory("incomplete-rootfs").toFile()
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                RuntimeRootfsInstaller.extract(ByteArrayInputStream(archive.toByteArray()), root)
+            }
+            assertFalse(File(root, "opt/hermes/.venv/bin/hermes").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private fun rootfsArchive(includeHermes: Boolean): ByteArrayOutputStream {
+        val bytes = ByteArrayOutputStream()
+        TarArchiveOutputStream(GzipCompressorOutputStream(bytes)).use { tar ->
+            fun entry(path: String, contents: String, executable: Boolean = false) {
+                val data = contents.toByteArray()
+                val item = TarArchiveEntry(path).apply {
+                    size = data.size.toLong()
+                    mode = if (executable) 0b111_101_101 else 0b110_100_100
+                }
+                tar.putArchiveEntry(item)
+                tar.write(data)
+                tar.closeArchiveEntry()
+            }
+            entry("bin/bash", "shell", executable = true)
+            entry("opt/tools/bin/uv", "uv", executable = true)
+            entry("opt/hermes/pyproject.toml", "[project]")
+            if (includeHermes) entry("opt/hermes/.venv/bin/hermes", "hermes", executable = true)
+        }
+        return bytes
     }
 }

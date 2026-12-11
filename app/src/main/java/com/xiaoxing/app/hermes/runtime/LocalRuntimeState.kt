@@ -73,7 +73,7 @@ class LocalRuntimeLayout(baseDir: File) {
     /** host 侧 proot 的可写临时目录（ELF 加载）。 */
     fun prootTmp(): File = File(root, "proot-tmp")
 
-    fun installedMarker(): File = File(root, ".installed")
+    fun installedMarker(): File = File(rootfs, ".xiaoxing-installed")
 
     fun ensureDirs() {
         logs.mkdirs(); home.mkdirs(); scripts.mkdirs(); tools.mkdirs(); proot.mkdirs()

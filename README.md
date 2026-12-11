@@ -36,11 +36,13 @@ APK：`app/build/outputs/apk/debug/app-debug.apk`。
 
 ## 手机本机 Hermes
 
-小星内置 Linux 运行环境（PRoot + Ubuntu 24.04），无需安装 Termux。在运行环境页添加本机环境，点击“安装并启动”即可下载、校验并启动 Hermes。首次运行下载约 30 MB 的 Ubuntu base 和固定版本的 Hermes；已安装则直接启动，不自动升级。
+小星内置 Linux 运行环境（PRoot + Ubuntu 24.04），无需安装 Termux。在运行环境页添加本机环境，点击“安装并启动”下载带固定 Hermes 与完整 Python 依赖的预制 rootfs，经 SHA-256 校验和文件完整性检查后激活；不在手机上运行 apt/dpkg。首次下载体积以发布包为准，已安装时直接启动，不自动升级。
 
 托管实例固定使用 `http://127.0.0.1:8642`，配置和数据在应用私有目录，不影响系统其他应用。模型登录或 API Key 需本人提供；可通过“配置模型提供商”填写。Android 可能回收后台进程，不能保证熄屏定时任务；需要可靠自动执行时使用远端常驻实例。本机运行 Agent 也不等于离线模型推理。
 
 **构建边界**：本机运行将 targetSdk 降至 28，以允许 PRoot 从应用私有目录执行 guest 文件；这意味着当前构建按直接 APK 分发，不适合 Google Play 上架。x86_64 模拟器不能证明 ARM64 真机兼容；真实 arm64 设备验证缺失时仅报告模拟器覆盖。
+
+预制运行时由 `.github/workflows/build-runtime-release.yml` 手动构建。工作流为 arm64-v8a 与 x86_64 生成独立 rootfs，计算摘要，将当前仓库的 Release 下载地址和摘要写入 APK 的 runtime manifest，再发布 APK 与归档。开发源码中的 manifest 不绑定未发布的预制包；直接本地构建的 APK 会明确报告尚未绑定预制 rootfs，不回退到设备端 apt/dpkg。首次分发前须在实际 GitHub 仓库运行该工作流并验证产物。
 
 ## 结构
 

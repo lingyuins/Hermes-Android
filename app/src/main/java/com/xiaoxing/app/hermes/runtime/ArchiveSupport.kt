@@ -31,24 +31,29 @@ object ArchiveSupport {
             Wrapper.GZIP -> GzipCompressorInputStream(BufferedInputStream(input))
             Wrapper.XZ -> XZCompressorInputStream(BufferedInputStream(input))
         }
+        val hardLinks = mutableListOf<Pair<File, File>>()
         TarArchiveInputStream(raw).use { tar ->
             while (true) {
                 val entry = tar.nextEntry ?: break
                 val target = target(dest, entry.name) ?: continue
                 when {
                     entry.isDirectory -> target.mkdirs()
-                    entry.isSymbolicLink || entry.isLink -> {
-                        // 只保留目标在包内的相对符号链接；guest 内 /bin/sh 等绝对链接指向宿主路径则丢弃。
+                    entry.isSymbolicLink -> {
                         val link = entry.linkName
-                        if (link.startsWith("/") || isWindowsAbs(link) || link.split('/').contains("..")) continue
-                        val linkTarget = File(target.parentFile, link).canonicalFile
-                        if (!linkTarget.path.startsWith(dest.canonicalPath)) continue
-                        target.delete()
-                        try {
-                            java.nio.file.Files.createSymbolicLink(target.toPath(), java.nio.file.Paths.get(link))
-                        } catch (_: Exception) {
-                            // Windows/无权限环境下跳过链接创建；guest 不依赖符号链接。
-                        }
+                        if (isWindowsAbs(link)) throw UnsafeEntry(link)
+                        val root = dest.absoluteFile.toPath().normalize()
+                        val parent = requireNotNull(target.absoluteFile.parentFile).toPath()
+                        val resolved = if (link.startsWith("/")) root.resolve(link.trimStart('/')).normalize()
+                            else parent.resolve(link).normalize()
+                        if (!resolved.startsWith(root)) throw UnsafeEntry(link)
+                        target.parentFile?.mkdirs()
+                        java.nio.file.Files.deleteIfExists(target.toPath())
+                        val relative = parent.relativize(resolved)
+                        java.nio.file.Files.createSymbolicLink(target.toPath(), relative)
+                    }
+                    entry.isLink -> {
+                        val source = target(dest, entry.linkName) ?: throw UnsafeEntry(entry.linkName)
+                        hardLinks.add(target to source)
                     }
                     entry.isFile -> {
                         require(entry.size <= MAX_ENTRY_BYTES) { "archive entry too large: ${entry.name}" }
@@ -58,6 +63,12 @@ object ArchiveSupport {
                     }
                 }
             }
+        }
+        for ((target, source) in hardLinks) {
+            require(source.isFile) { "archive hardlink source missing: $source" }
+            target.parentFile?.mkdirs()
+            source.copyTo(target, overwrite = true)
+            if (source.canExecute()) target.setExecutable(true, true)
         }
     }
 

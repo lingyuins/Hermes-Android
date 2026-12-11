@@ -30,6 +30,11 @@ fun HermesConnectionPage(vm: HermesViewModel) {
     var modelDialog by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { RemotePanel { Text("运行环境", fontSize = 24.sp); Text(state.status); Text("远端仅允许 HTTPS；本机可使用回环 HTTP。Token 由 Android Keystore 加密保存。"); if(state.busy) Text("请求处理中…") } }
+        if(state.error != null) item { RemotePanel {
+            Text("操作失败", fontSize = 20.sp)
+            Text(state.error!!)
+            TextButton(text = "知道了", onClick = vm::clearError)
+        } }
         items(state.environments, key = { it.id }) { env -> RemotePanel {
             Text(env.name, fontSize = 20.sp); Text(env.baseUrl); Text(if(env.local) "本机 Hermes（内置运行时）" else "远端 Hermes")
             TextButton(text = if(state.active?.id == env.id) "当前环境" else "切换到此环境", enabled = !state.busy && state.active?.id != env.id, onClick = { vm.select(env.id) })
@@ -39,13 +44,14 @@ fun HermesConnectionPage(vm: HermesViewModel) {
         } }
         item { TextButton(text = "添加远端环境", enabled = !state.busy, onClick = { editId = null; name = "我的 Hermes"; base = "https://"; token = ""; local = false; editing = true }, modifier = Modifier.fillMaxWidth()) }
         item { TextButton(text = "添加本机环境", enabled = !state.busy, onClick = {
-            editId = null; name = "手机上的 Hermes"; base = "http://127.0.0.1:8642"; local = true
+            editId = null; name = "手机上的 Hermes"; base = LOCAL_HERMES_BASE; local = true
             val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
             token = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }; editing = true
         }, modifier = Modifier.fillMaxWidth()) }
         if(editing) item { RemotePanel {
             RemoteField(name, { name = it }, "环境名称")
-            RemoteField(base, { base = it }, "服务根地址（不要追加 /v1）")
+            if(local) Text("服务根地址：$LOCAL_HERMES_BASE（固定使用 http 回环、8642、无路径）", fontSize = 13.sp)
+            else RemoteField(base, { base = it }, "服务根地址（不要追加 /v1）")
             RemoteField(token, { token = it }, if(editId == null) "API Token" else "新 Token（留空保留原值）", secret = true)
             Text(if(local) "本机实例使用独立目录 ~/.hermes-xiaoxing，不修改现有 ~/.hermes。" else "服务器拥有终端与工具权限，请只连接可信 Hermes。")
             TextButton(text = "保存环境", enabled = !state.busy, onClick = { vm.saveEnvironment(editId, name, base, token, local); token = ""; editing = false })
@@ -66,14 +72,14 @@ fun HermesConnectionPage(vm: HermesViewModel) {
                 LocalPhase.WaitingModel ->
                     Row { TextButton(text = "启动", onClick = vm::localStart); TextButton(text = "配置模型提供商", onClick = { modelDialog = true }) }
                 LocalPhase.Running ->
-                    Row { TextButton(text = "停止", onClick = vm::localStop); TextButton(text = "重启", onClick = { vm.localStop(); vm.localStart() }); TextButton(text = "配置模型提供商", onClick = { modelDialog = true }) }
+                    Row { TextButton(text = "停止", onClick = vm::localStop); TextButton(text = "重启", onClick = vm::localRestart); TextButton(text = "配置模型提供商", onClick = { modelDialog = true }) }
                 else -> Text("处理中…", fontSize = 13.sp)
             }
             if(state.local.log.isNotEmpty()) {
                 Text("日志", fontSize = 16.sp)
                 state.local.log.takeLast(8).forEach { Text(it, fontSize = 12.sp, color = COUITheme.colorScheme.labelSecondary) }
             }
-            Text("首次安装下载约 30 MB Ubuntu base 与固定版本 Hermes；已安装则直接启动，不自动升级。API 仅监听 127.0.0.1:8642，数据在应用私有目录。", fontSize = 13.sp)
+            Text("首次下载包含 Hermes 和依赖的预制 Ubuntu rootfs，体积以发布包为准；校验完成后才激活，不在手机上运行 apt/dpkg。API 仅监听 127.0.0.1:8642，数据在应用私有目录。", fontSize = 13.sp)
         } }
     }
     if(modelDialog) {

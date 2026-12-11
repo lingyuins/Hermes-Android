@@ -60,6 +60,35 @@ class RuntimeInstallerTest {
             RuntimeInstaller.requireSpace(1000L, 500L)
         }
     }
+    @Test
+    fun keepsPreviousRootfsUntilStagingIsExplicitlyCommitted() {
+        val parent = java.nio.file.Files.createTempDirectory("rootfs-swap").toFile()
+        val active = File(parent, "rootfs").apply { mkdirs(); File(this, "version").writeText("old") }
+        val backup = File(parent, "rootfs.backup")
+        val staging = File(parent, "staging").apply { mkdirs(); File(this, "version").writeText("new") }
+
+        RuntimeInstaller.atomicSwap(staging, active, backup)
+
+        assertEquals("new", File(active, "version").readText())
+        assertEquals("old", File(backup, "version").readText())
+        RuntimeInstaller.rollbackSwap(active, backup)
+        assertEquals("old", File(active, "version").readText())
+        assertFalse(backup.exists())
+    }
+
+    @Test
+    fun commitsRootfsSwapOnlyAfterInstallSucceeds() {
+        val parent = java.nio.file.Files.createTempDirectory("rootfs-commit").toFile()
+        val active = File(parent, "rootfs").apply { mkdirs(); File(this, "version").writeText("old") }
+        val backup = File(parent, "rootfs.backup")
+        val staging = File(parent, "staging").apply { mkdirs(); File(this, "version").writeText("new") }
+
+        RuntimeInstaller.atomicSwap(staging, active, backup)
+        RuntimeInstaller.commitSwap(backup)
+
+        assertEquals("new", File(active, "version").readText())
+        assertFalse(backup.exists())
+    }
 
     private fun sha256(value: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())

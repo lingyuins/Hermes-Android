@@ -11,7 +11,7 @@ import java.net.URI
 import java.nio.channels.FileLock
 
 /**
- * 本机运行时引擎：应用私有目录下的下载、校验、解压、Hermes 安装、PRoot 启动/停止。
+ * 本机运行时引擎：下载并校验预制 rootfs、解压 PRoot、配置 Hermes，并管理网关进程。
  *
  * 所有方法都是阻塞的，调用方须在后台线程执行；并发由 [lock] 文件锁 + 调用方串行化保证。
  * 失败 fail-closed：staging 不完整时不切换 rootfs，已启动进程身份不匹配时不杀。
@@ -59,22 +59,32 @@ class LocalRuntimeEngine(private val context: Context) {
         withLock {
             if (isInstalled() && installedVersion() == manifest.runtimeVersion) return@withLock
             layout.staging.deleteRecursively()
-            layout.staging.mkdirs()
+            check(layout.staging.mkdirs()) { "cannot create runtime staging directory" }
+            var swapped = false
             try {
-                downloadUbuntuBase(abi, report)
+                val rootfsSpec = manifest.prebuiltRootfs
+                    ?: throw IllegalStateException("此 APK 未绑定已发布的预制 rootfs；请使用运行时发布工作流生成的 APK")
+                val archive = rootfsSpec.archives.getValue(abi)
+                report(LocalPhase.Downloading, "下载预制 Hermes 运行环境")
+                val downloaded = fetch(archive.file, rootfsSpec.url(abi), archive.sha256, archive.bytes) { msg ->
+                    report(LocalPhase.Downloading, msg)
+                }
                 extractProot(abi, report)
-                downloadTools(abi, report)
-                report(LocalPhase.Extracting, "解压 rootfs")
-                swapRootfs()
-                report(LocalPhase.InstallingHermes, "安装 Hermes ${manifest.hermes.version}")
-                runGuestScript(GuestScripts.installHermes(manifest), token, report)
-                writeGuestConfig(token)
-                File(layout.root, ".installed").writeText(manifest.runtimeVersion)
+                val candidate = File(layout.staging, "rootfs")
+                report(LocalPhase.Extracting, "校验并解压预制 rootfs")
+                downloaded.inputStream().use { RuntimeRootfsInstaller.extract(it, candidate) }
+                writeGuestConfig(token, rootfs = candidate)
+                File(candidate, ".xiaoxing-installed").writeText(manifest.runtimeVersion)
+                RuntimeInstaller.atomicSwap(candidate, layout.rootfs, layout.backup)
+                swapped = true
+                check(isInstalled() && installedVersion() == manifest.runtimeVersion) { "cannot verify activated runtime" }
+                swapped = false // The version marker moves atomically with the complete rootfs.
+                RuntimeInstaller.commitSwap(layout.backup)
                 report(LocalPhase.WaitingModel, "安装完成")
-            } catch (e: Exception) {
-                // 失败时保留缓存目录供下次复用；只清理解压中间产物 staging。
+            } catch (failure: Throwable) {
+                if (swapped) RuntimeInstaller.rollbackSwap(layout.rootfs, layout.backup)
                 layout.staging.deleteRecursively()
-                throw e
+                throw failure
             }
         }
     }
@@ -113,10 +123,10 @@ class LocalRuntimeEngine(private val context: Context) {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /** 写入 guest 配置：API server loopback + token（0600）。不含 provider key。 */
-    fun writeGuestConfig(token: String, provider: String = "", model: String = "", providerKey: String = "") {
+    /** Write guest configuration into the active or staged rootfs without changing the user home. */
+    fun writeGuestConfig(token: String, provider: String = "", model: String = "", providerKey: String = "", rootfs: File = layout.rootfs) {
         HermesInstaller.install(
-            rootfs = layout.rootfs,
+            rootfs = rootfs,
             hermesHome = layout.home,
             token = token,
             provider = provider,
@@ -124,9 +134,9 @@ class LocalRuntimeEngine(private val context: Context) {
             providerKey = providerKey,
             download = { target -> target.mkdirs() },
         )
-        // .env 含 API_SERVER_KEY=token；确保权限 0600。
-        File(layout.home, ".env").setReadable(false, false)
-        File(layout.home, ".env").setReadable(true, true)
+        val envFile = File(layout.home, ".env")
+        envFile.setReadable(false, false)
+        envFile.setReadable(true, true)
     }
 
     /** 启动网关：前台服务调用；阻塞直到健康检查通过或失败。 */
@@ -197,21 +207,8 @@ class LocalRuntimeEngine(private val context: Context) {
         }
     }
 
-    // ---- 下载与解压 ----
+    // ---- Extract prebuilt runtime; package-manager writes stay in the release build environment. ----
 
-    private fun downloadUbuntuBase(abi: String, report: (LocalPhase, String) -> Unit) {
-        val archive = manifest.ubuntu.archives.getValue(abi)
-        report(LocalPhase.Downloading, "Ubuntu ${manifest.ubuntu.version} base（约 ${archive.bytes / 1024 / 1024} MB）")
-        fetch(archive.file, "${manifest.ubuntu.baseUrl}/${archive.file}", archive.sha256, archive.bytes, { pct ->
-            report(LocalPhase.Downloading, "Ubuntu base $pct%")
-        }) { msg ->
-            report(LocalPhase.Downloading, msg)
-        }
-        report(LocalPhase.Verifying, "Ubuntu base")
-        BufferedInputStream(File(cache(), archive.file).inputStream()).use {
-            RuntimeInstaller.verifySha256(abi, "ubuntu", archive.file, it, manifest)
-        }
-    }
 
     private fun extractProot(abi: String, report: (LocalPhase, String) -> Unit) {
         val debs = manifest.proot.debs.getValue(abi)
@@ -250,64 +247,11 @@ class LocalRuntimeEngine(private val context: Context) {
         env["PROOT_LOADER"] = prootLoader().absolutePath
         // guest 内 /tmp 由 rootfs 提供；host 侧 proot 需要可写 tmp 做 ELF 加载。
         env["PROOT_TMP_DIR"] = layout.prootTmp().apply { mkdirs() }.absolutePath
-        // Android 11+ 内核 seccomp 拦截 faccessat2/fchmodat2，dpkg 权限检查与解压管道因此失败。
-        // 禁用 PRoot 的 seccomp 加速，改回 ptrace 模拟以支持新系统调用。
+        // Keep PRoot's syscall path compatible with the Android application sandbox.
         env["PROOT_NO_SECCOMP"] = "1"
         return env
     }
 
-    private fun downloadTools(abi: String, report: (LocalPhase, String) -> Unit) {
-        // 最小工具集：uv + python standalone；git 通过 rootfs 内 apt 安装。
-        report(LocalPhase.Downloading, "Python/uv 工具链")
-        val tools = manifest.toolsSection
-        val files = tools.map { (name, target) ->
-            name to fetch(target.file, "${target.url}/${target.file}", target.sha256, -1) { msg ->
-                report(LocalPhase.Downloading, msg)
-            }
-        }
-        report(LocalPhase.Extracting, "工具链")
-        val dest = File(layout.staging, "tools").apply { mkdirs() }
-        for ((_, file) in files) {
-            val wrapper = when {
-                file.name.endsWith(".tar.gz") || file.name.endsWith(".tgz") -> ArchiveSupport.Wrapper.GZIP
-                file.name.endsWith(".tar.xz") -> ArchiveSupport.Wrapper.XZ
-                else -> ArchiveSupport.Wrapper.NONE
-            }
-            BufferedInputStream(file.inputStream()).use { ArchiveSupport.untar(it, dest, wrapper) }
-        }
-    }
-
-    private fun swapRootfs() {
-        val rootfsTarget = File(layout.staging, "rootfs")
-        rootfsTarget.mkdirs()
-        val archive = File(cache(), manifest.ubuntu.archives.getValue(abi()).file)
-        BufferedInputStream(archive.inputStream()).use {
-            ArchiveSupport.untar(it, rootfsTarget, ArchiveSupport.Wrapper.GZIP)
-        }
-        // 移入工具链。
-        val toolsSrc = File(layout.staging, "tools")
-        if (toolsSrc.isDirectory) {
-            toolsSrc.copyRecursively(File(rootfsTarget, "opt/tools"), overwrite = true)
-        }
-        layout.ensureDirs()
-        RuntimeInstaller.atomicSwap(rootfsTarget, layout.rootfs, layout.backup)
-    }
-
-    private fun runGuestScript(script: String, token: String, report: (LocalPhase, String) -> Unit) {
-        val name = "install-${System.currentTimeMillis()}.sh"
-        File(layout.scripts, name).writeText(script)
-        val proot = prootBinary()
-        val argv = ProotLauncher.prootArgv(layout, proot, name)
-        val builder = ProcessBuilder(argv)
-        builder.environment().putAll(prootEnv(token))
-        builder.redirectErrorStream(true)
-        val process = builder.start()
-        val output = process.inputStream.bufferedReader().readText()
-        val code = process.waitFor()
-        if (code != 0) {
-            throw ProotLauncher.StartFailed("guest 安装脚本退出码 $code：${output.takeLast(400)}")
-        }
-    }
 
     private fun download(url: String, dest: File, expectedBytes: Long, progress: (Int) -> Unit) {
         val conn = openFollowingRedirects(url)
@@ -365,35 +309,9 @@ class LocalRuntimeEngine(private val context: Context) {
     }
 
     private fun debDir(file: String): String = when {
-        file.startsWith("proot") -> "p/proot"
-        file.startsWith("libtalloc") -> "libt/libtalloc"
-        file.startsWith("libandroid-shmem") -> "liba/libandroid-shmem"
-        else -> ""
+        file.startsWith("proot_") -> "p/proot"
+        file.startsWith("libtalloc_") -> "libt/libtalloc"
+        file.startsWith("libandroid-shmem_") -> "liba/libandroid-shmem"
+        else -> throw IllegalArgumentException("unknown pinned PRoot dependency")
     }
-
-    private fun debKind(file: String): String = when {
-        file.startsWith("proot") -> "proot"
-        file.startsWith("libtalloc") -> "libtalloc"
-        else -> "libandroid-shmem"
-    }
-
-    private val RuntimeManifest.toolsSection: List<Pair<String, ToolTarget>>
-        get() {
-            val abi = abi()
-            return listOf("uv", "python").map { name ->
-                name to ToolTarget(toolFile(name, abi), toolSha(name, abi), toolUrl(name, abi))
-            }
-        }
-
-    private fun toolSha(tool: String, abi: String): String = toolsJson.getJSONObject(tool).getJSONObject("targets").getJSONObject(abi).getString("sha256")
-    private fun toolUrl(tool: String, abi: String): String = toolsJson.getJSONObject(tool).getJSONObject("targets").getJSONObject(abi).getString("url")
-    private fun toolFile(tool: String, abi: String): String = toolsJson.getJSONObject(tool).getJSONObject("targets").getJSONObject(abi).getString("file")
-
-    private val toolsJson: JSONObject by lazy {
-        JSONObject(
-            context.assets.open("runtime-manifest.json").use { it.readBytes().toString(Charsets.UTF_8) },
-        ).getJSONObject("tools")
-    }
-
-    private data class ToolTarget(val file: String, val sha256: String, val url: String)
 }
