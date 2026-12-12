@@ -3,7 +3,16 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+val embeddedTermux = providers.gradleProperty("embeddedTermux").orNull == "true"
+val termuxAssets = providers.gradleProperty("termuxAssets").orNull
 android {
+    if (embeddedTermux && termuxAssets != null) {
+        for (name in listOf("hermes.deb", "bash.deb")) {
+            require(file("$termuxAssets/termux/$name").isFile) { "Missing offline package: $name" }
+        }
+        sourceSets.getByName("main").assets.srcDir(termuxAssets)
+        androidResources { noCompress += "deb" }
+    }
     namespace = "com.xiaoxing.app"
     compileSdk { version = release(37) { minorApiLevel = 0 } }
     defaultConfig {
@@ -11,8 +20,12 @@ android {
         minSdk = 26
         // targetSdk 28：允许 PRoot 从应用私有目录 exec guest 文件；仅适合直接 APK 分发，不上 Google Play。
         targetSdk = 28
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = if (embeddedTermux) 3 else 1
+        versionName = if (embeddedTermux) "0.1.0-termux.1" else "0.1.0"
+        if (embeddedTermux) applicationIdSuffix = ".nativebeta"
+        manifestPlaceholders["appLabel"] = if (embeddedTermux) "小星·原生版" else "小星"
+        buildConfigField("boolean", "EMBEDDED_TERMUX", embeddedTermux.toString())
+        buildConfigField("boolean", "OFFLINE_TERMUX", (embeddedTermux && termuxAssets != null).toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }
