@@ -26,6 +26,23 @@ class ProotLauncherTest {
     }
 
     @Test
+    fun gatewayKeepsAppUidAndHermesRootGuard() {
+        val dir = layout()
+        try {
+            val executable = File(dir.root.parentFile, "proot").apply {
+                writeText("")
+                setExecutable(true)
+            }
+            val argv = ProotLauncher.prootArgv(dir, executable, "run-gateway.sh")
+            assertFalse(argv.any { it in setOf("-0", "--root-id", "-i", "--change-id") || it.startsWith("--change-id=") })
+            assertFalse(ProotLauncher.env("test-token", "marker").containsKey("HERMES_ALLOW_ROOT_GATEWAY"))
+            assertFalse(GuestScripts.runGateway().contains("HERMES_ALLOW_ROOT_GATEWAY"))
+        } finally {
+            dir.root.parentFile!!.deleteRecursively()
+        }
+    }
+
+    @Test
     fun envCarriesMarkerAndTokenNotInArgv() {
         val env = ProotLauncher.env("tok1234567890123", "marker-x")
         assertEquals("marker-x", env[ProotLauncher.MARKER_ENV])
