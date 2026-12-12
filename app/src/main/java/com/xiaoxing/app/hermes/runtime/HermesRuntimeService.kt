@@ -11,13 +11,13 @@ import android.os.Build
 import android.os.IBinder
 
 /**
- * 本机 Hermes 网关前台服务：带常驻通知管理 PRoot 进程。
+ * 本机 Hermes 网关前台服务：带常驻通知管理 本机网关进程。
  *
  * - [ACTION_START]：启动网关并等待健康检查；重复 START 幂等，只广播真实 Running。
  * - [ACTION_STOP]：销毁自有进程并等待退出，然后移除通知并停止服务。
  * - [ACTION_RESTART]：单条命令内先完成停止再启动，页面不再发两个 Intent。
  *
- * 进程所有权：PRoot 进程只由本服务通过 [GatewayLifecycle] 创建和停止；ViewModel 只发 Intent。
+ * 进程所有权：本机网关进程只由本服务通过 [GatewayLifecycle] 创建和停止；ViewModel 只发 Intent。
  * 启动/停止/重启在执行器上按提交顺序串行，STOP/RESTART 会抢占正在等待健康检查的 START。
  * 系统回收（intent 为 null）时不自行启动：token 不落盘，等用户打开小星后由 ViewModel 恢复。
  */
@@ -38,6 +38,7 @@ class HermesRuntimeService : Service() {
                 }
             },
             publish = ::onStatus,
+            healthTimeoutMs = if (com.xiaoxing.app.BuildConfig.EMBEDDED_TERMUX) 180_000 else 60_000,
         )
     }
 
@@ -151,7 +152,7 @@ class HermesRuntimeService : Service() {
     }
 
     override fun onDestroy() {
-        // 释放服务持有的进程：按 pid 归属兜底 + 强杀自有进程，不把 PRoot 留成孤儿。
+        // 释放服务持有的进程：按 pid 归属兜底 + 强杀自有进程，避免网关进程成为孤儿。
         lifecycle.release()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()

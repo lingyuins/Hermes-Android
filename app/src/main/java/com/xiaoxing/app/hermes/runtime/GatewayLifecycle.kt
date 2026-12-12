@@ -231,7 +231,7 @@ class GatewayLifecycle(
         val deadline = System.currentTimeMillis() + healthTimeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (abandoned || generation != stopRequests.get()) return Health.Aborted
-            if (!alive(process)) return Health.Unhealthy("网关进程已退出")
+            if (!alive(process)) return Health.Unhealthy("网关进程已退出，退出码 ${runCatching { process.exitValue() }.getOrNull() ?: "未知"}")
             val slice = minOf(healthSliceMs, (deadline - System.currentTimeMillis())).coerceAtLeast(1)
             val healthy = try {
                 engine.awaitHealthy(slice)

@@ -1,0 +1,97 @@
+package com.xiaoxing.app.hermes.runtime
+
+import java.io.File
+import java.io.InputStream
+import java.util.concurrent.TimeUnit
+
+/** The two immutable aarch64 packages are extracted under our own UID. No external Termux install. */
+object TermuxRuntime {
+    const val CONFIG_SCHEMA = 56 // hermes_cli/config_defaults.py in the pinned canary
+    const val VERSION = "hermes-0.23.6-canary.20261204T064749Z-termux-arm64-r1"
+    private const val USR = "data/data/com.termux/files/usr"
+    private const val ROOT = "$USR/lib/hermes-agent"
+    private const val PYTHON = "$ROOT/tools/python/$USR"
+    data class Package(val file: String, val url: String, val bytes: Long, val sha256: String)
+    val packages = listOf(
+        Package("hermes.deb",
+            "https://hermes-assets.nousresearch.com/releases/termux/canary/pool/canary.20261204T064749Z-v0.23.6/h/hermes-agent_0.23.6~canary.20261204T064749Z-1_aarch64.deb",
+            197113628, "b1c2341c89587aca39c32e1518d79e8c7520bc6dfa09f7800202b672754fbc2b"),
+        Package("bash.deb", "https://packages.termux.dev/apt/termux-main/pool/main/b/bash/bash_5.3.20_aarch64.deb",
+            956852, "26b5b3ab5b0ac0e3b372ac1e7ddd89270519c1eb25b88fe4175485c2de8086b2"),
+    )
+
+    fun verify(pkg: Package, input: InputStream) {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(65536)
+        var size = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            size += n
+            digest.update(buf, 0, n)
+        }
+        val hash = digest.digest().joinToString("") { "%02x".format(it) }
+        check(size == pkg.bytes && hash == pkg.sha256) { "${pkg.file} 完整性检查失败" }
+    }
+
+    fun ready(dir: File): Boolean = File(dir, "$USR/bin/hermes").canExecute() &&
+        File(dir, "$USR/bin/xiaoxing-gateway.py").isFile &&
+        File(dir, "$USR/bin/bash").canExecute() && File(dir, "$ROOT/venv/bin/python").canExecute() &&
+        File(dir, "$ROOT/app/hermes_cli/main.py").isFile
+
+    fun prepare(dir: File, script: String, gateway: String) {
+        val python = File(dir, "$ROOT/venv/bin/python")
+        check(python.canonicalFile == File(dir, "$PYTHON/bin/python3.14").canonicalFile && python.canExecute()) {
+            "Termux Python 路径无效"
+        }
+        val bin = File(dir, "$USR/bin")
+        File(bin, "xiaoxing-gateway.py").writeText(gateway)
+        File(bin, "hermes").apply {
+            writeText(script)
+            check(setExecutable(true, true)) { "无法设置启动脚本权限" }
+        }
+        java.nio.file.Files.createSymbolicLink(File(bin, "sh").toPath(), java.nio.file.Paths.get("bash"))
+        relocate(dir, dir)
+        check(ready(dir)) { "Termux 运行时不完整" }
+    }
+
+    fun relocate(dir: File, destination: File) {
+        val cfg = File(dir, "$ROOT/venv/pyvenv.cfg")
+        val lines = cfg.readLines()
+        check(lines.count { it.startsWith("home = ") } == 1) { "Python 虚拟环境格式异常" }
+        cfg.writeText(lines.joinToString("\n", postfix = "\n") {
+            if (it.startsWith("home = ")) "home = ${File(destination, "$PYTHON/bin").absolutePath}" else it
+        })
+    }
+
+    fun command(layout: LocalRuntimeLayout, dir: File, token: String? = null): ProcessBuilder {
+        val prefix = File(dir, USR)
+        val home = File(layout.root, "user").apply { mkdirs() }
+        val tmp = File(layout.root.parentFile, "tmp").apply { mkdirs() }
+        val args = if (token == null) listOf("--xiaoxing-check") else listOf("gateway", "run")
+        val builder = ProcessBuilder(listOf("/system/bin/sh", File(prefix, "bin/hermes").absolutePath) + args)
+        builder.directory(home)
+        with(builder.environment()) {
+            put("PREFIX", prefix.absolutePath)
+            put("HOME", home.absolutePath)
+            put("HERMES_HOME", layout.home.absolutePath)
+            put("TMPDIR", tmp.absolutePath)
+            if (token != null) putAll(ProotLauncher.env(token, layout.markerValue))
+        }
+        return builder.redirectErrorStream(true)
+    }
+
+    fun probe(layout: LocalRuntimeLayout, dir: File) {
+        val log = File(layout.logs, "check.log")
+        val proc = command(layout, dir).redirectOutput(log).start()
+        try {
+            check(proc.waitFor(120, TimeUnit.SECONDS)) { "原生运行时自检超时" }
+            check(proc.exitValue() == 0) {
+                val error = log.takeIf { it.exists() }?.readText()?.trim()?.takeLast(420).orEmpty()
+                "原生自检失败（${proc.exitValue()}） ${LocalRuntimeStatus.redact(error)}"
+            }
+        } finally {
+            if (proc.isAlive) proc.destroyForcibly()
+        }
+    }
+}

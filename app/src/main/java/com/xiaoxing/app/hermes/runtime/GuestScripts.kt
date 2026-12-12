@@ -9,6 +9,8 @@ object GuestScripts {
     /** 以固定参数启动 Hermes 网关：loopback + 固定端口，token 经环境变量注入。 */
     fun runGateway(): String = """
         set -eu
+        printf '\n--- 小星启动 Hermes 网关 · EUID=%s ---\n' "${'$'}EUID"
+        export USER=xiaoxing LOGNAME=xiaoxing
         export HOME=/home/xiaoxing
         export HERMES_HOME=/home/xiaoxing
         export PATH=/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

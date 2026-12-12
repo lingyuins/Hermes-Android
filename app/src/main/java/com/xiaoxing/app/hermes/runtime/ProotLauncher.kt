@@ -16,13 +16,12 @@ object ProotLauncher {
 
     /** guest 命令行：PRoot 以私有 rootfs 为根，隔离 HOME，不挂载共享存储。
      *  Termux proot 5.1.x 用短选项：-r rootfs、-b 绑定、-w 工作目录。
-     *  工具链在 rootfs 内的 /opt/tools，不再额外绑定 host 目录。 */
+     *  依赖已在构建阶段装好，网关保留 Android 应用 UID，避免触发 Hermes 的 root 启动保护。 */
     fun prootArgv(layout: LocalRuntimeLayout, prootBinary: File, scriptInGuest: String, rootfs: File = layout.rootfs): List<String> {
         require(prootBinary.isFile && prootBinary.canExecute()) { "proot binary missing or not executable" }
         return listOf(
             prootBinary.absolutePath,
             "-r", rootfs.absolutePath,
-            "-0", // 伪装 root：dpkg/apt 需要 superuser 身份。
             "-b", "/dev",
             "-b", "/proc",
             // guest 内只暴露应用私有目录；不绑定共享存储、不绑定其他应用数据。

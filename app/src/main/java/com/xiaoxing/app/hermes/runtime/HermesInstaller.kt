@@ -95,6 +95,7 @@ object HermesInstaller {
         providerKey: String,
         apiHost: String = "127.0.0.1",
         apiPort: Int = 8642,
+        initialSchemaVersion: Int? = null,
         download: (File) -> Unit = { throw UnsupportedOperationException("download not implemented") },
     ): Result {
         require(apiHost == "127.0.0.1") { "API server must bind to loopback" }
@@ -118,7 +119,8 @@ object HermesInstaller {
         val home = hermesHome.apply { mkdirs() }
         val configFile = File(home, "config.yaml")
         val envFile = File(home, ".env")
-        val existingConfig = configFile.takeIf { it.isFile }?.readText(Charsets.UTF_8).orEmpty()
+        val existingConfig = if (configFile.isFile) configFile.readText(Charsets.UTF_8)
+            else initialSchemaVersion?.let { "_config_version: $it\n" }.orEmpty()
         val existingEnv = envFile.takeIf { it.isFile }?.readText(Charsets.UTF_8).orEmpty()
 
         val selected = if (providerValue.isNotEmpty()) {

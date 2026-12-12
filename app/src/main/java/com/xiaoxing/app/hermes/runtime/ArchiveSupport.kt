@@ -42,7 +42,9 @@ object ArchiveSupport {
                         val link = entry.linkName
                         if (isWindowsAbs(link)) throw UnsafeEntry(link)
                         val root = dest.absoluteFile.toPath().normalize()
-                        val parent = requireNotNull(target.absoluteFile.parentFile).toPath()
+                        // Android 的 Path.relativize 会把 deb 条目开头的 "./" 算作一级目录。
+                        // 两端都先规范化，否则同目录的库链接会多退一级。
+                        val parent = requireNotNull(target.absoluteFile.parentFile).toPath().normalize()
                         val resolved = if (link.startsWith("/")) root.resolve(link.trimStart('/')).normalize()
                             else parent.resolve(link).normalize()
                         if (!resolved.startsWith(root)) throw UnsafeEntry(link)
