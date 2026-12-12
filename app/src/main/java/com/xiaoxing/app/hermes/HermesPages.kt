@@ -55,7 +55,7 @@ fun HermesConnectionPage(vm: HermesViewModel) {
         if (BuildConfig.EMBEDDED_TERMUX && state.environments.none { it.local }) item { RemotePanel {
             Text("本机 Hermes · Termux 原生版", fontSize = 20.sp)
             Text(if (BuildConfig.OFFLINE_TERMUX) "已内置 ARM64 运行时，无需另装 Termux。" else "首次联网下载约 198 MB，无需另装 Termux。")
-            Text("请预留 1.5 GB 空间，安装时保持应用在前台。使用在线模型仍需网络和密钥。", fontSize = 13.sp)
+            Text("请预留 1.5 GB 空间，安装时可以离开此页面。使用在线模型仍需网络和密钥。", fontSize = 13.sp)
             TextButton(text = "一键安装并启动", enabled = !state.busy && !state.local.busy, onClick = {
                 val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
                 vm.saveEnvironment(null, "本机 Hermes", LOCAL_HERMES_BASE, secret, true)
@@ -171,8 +171,15 @@ fun HermesChatPage(vm: HermesViewModel) {
                 if (state.active?.protocol == ConnectionProtocol.DASHBOARD) {
                     Text("发送结果尚未确认。Dashboard 不保证幂等重放，只恢复原会话，不会再次发送。")
                 } else {
-                    Text("提交结果尚未确认。使用原幂等键查询／重试，不会生成新的任务身份。")
-                    TextButton(text = "确认原提交", enabled = !state.busy, onClick = vm::retrySubmission)
+                    var confirming by remember(state.active?.id, state.sessionId) { mutableStateOf(false) }
+                    Text("提交结果未知。请先检查原会话，任务可能仍在执行。仅在服务端支持持久幂等且尚未过期时才允许重试。")
+                    TextButton(text = "刷新原会话", enabled = !state.busy, onClick = vm::checkSubmissionHistory)
+                    TextButton(text = "用原请求重试", enabled = !state.busy, onClick = vm::retrySubmission)
+                    if (confirming) {
+                        Text("解除锁定不会停止原任务。再次发送相同消息可能重复执行。")
+                        TextButton(text = "我已核实，解除锁定且不重发", enabled = !state.busy, onClick = vm::acknowledgeSubmission)
+                        TextButton(text = "取消", onClick = { confirming = false })
+                    } else TextButton(text = "手动解除锁定", enabled = !state.busy, onClick = { confirming = true })
                 }
             }
             if(state.runId.isNotEmpty() || state.active?.protocol == ConnectionProtocol.DASHBOARD) {

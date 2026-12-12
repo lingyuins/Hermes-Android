@@ -17,9 +17,11 @@ APK：`app/build/outputs/apk/debug/app-debug.apk`。
 
 `com.xiaoxing.app.nativebeta` 与默认版本独立安装。仅支持 ARM64，沿用 targetSdk 28 的侧载模式。原生版使用 Termux 的 Bash 5.3.20 和 Hermes 0.23.6 canary（20261204T064749Z）自带的 Bionic Python、Node 和动态库。该版本只提供 Hermes 所需的精简环境，没有完整的 Termux 终端、apt 或 Ubuntu。原有 PRoot 版本仍是无参数构建的默认目标。两个版本不能同时占用 8642 端口。
 
-在“运行环境”点“一键安装并启动”。首次安装预留至少 1.5 GB 空间，保持应用在前台。启动后配置模型提供商、模型和密钥，重启本机网关。离线版只免去运行时下载，云端模型需要网络。出现故障时可在“诊断日志”查看自检及网关输出。测试版避免使用生产密钥，卸载会删除此包名下的数据。
+在“运行环境”点“一键安装并启动”。首次安装请预留至少 1.5 GB 空间。安装由前台服务执行，离开页面后仍会继续。启动后配置模型提供商、模型和密钥，重启本机网关。离线版只免去运行时下载，云端模型需要网络。出现故障时可在“诊断日志”查看自检及网关输出。测试版避免使用生产密钥，卸载会删除此包名下的数据。
 
 启动脚本先检查应用私有目录能否创建 Unix 控制套接字。可用时运行完整的 `hermes gateway run`。如果系统拒绝或不支持该操作，自动切换到 Hermes 自带的 APIServerAdapter，仅开启经过身份验证的本机 HTTP API。兼容模式不启动定时任务调度、消息平台和会话控制服务，详细健康状态可能显示 `degraded`。其他启动错误照常报告，保留错误原因。
+
+如需与旧测试版并存，可在下方原生版构建命令中加上 `-PisolatedTest=true`，生成“小星·修复测试版”（`com.xiaoxing.app.nativecheck`）。此包独立保存笔记和模型配置。使用前先停止其他版本正在运行的网关。
 
 轻量版在手机上下载两个固定版本的包并核对 SHA-256。
 
@@ -37,6 +39,12 @@ bash gradlew -PembeddedTermux=true -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:tes
 
 启动脚本位于 `app/src/main/assets/termux-hermes.sh`。安装器重定位 venv，执行 Bash、Python、TLS、SQLite、aiohttp 与 Hermes 导入自检，通过后才切换目录。前台服务启动网关并等待本机健康检查，令牌通过环境变量传递。更新运行时时需同步更新 TermuxRuntime 的包校验值、配置版本、Python 路径和下载脚本。
 
+### 安装恢复与网关诊断
+
+安装前按剩余下载量和解压需求检查可用空间。已知长度的归档支持断点续传，服务端忽略续传请求时会重新下载。安装程序将运行时、PRoot（若有）和 Hermes 用户配置一起切换，验证失败会回滚。切换过程中若应用被强制终止，请重新点安装，程序会先按恢复记录处理未完成的切换。
+
+网关运行期间持续检查进程，并定期请求本机健康接口。进程退出或连续三轮健康检查失败时，应用断开本机连接并显示原因，用户可手动重试。网关日志与自检日志分别保留当前文件和上一份，每份限 1 MiB。页面仅读取各文件末尾最多 64 KiB。
+
 ## 已有页面与交互
 
 - 聊天：本地文字记录，或连接 Hermes 后使用真实会话、流式回复、工具进度与审批、停止和恢复。
@@ -48,6 +56,8 @@ bash gradlew -PembeddedTermux=true -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:tes
 
 数据默认从空白状态开始，不把原型中的个人资料、订阅权益或新闻当作真实数据。笔记通过 `NotebookRepository` 隔离存储实现，当前保存于应用私有目录，不自动上传；卸载会删除本机数据。关闭系统备份，避免未经明确选择上传私人记录。
 
+同包名升级时，首次成功读取旧笔记后，应用将笔记写入私有 JSON 文件并保留旧数据。保存时使用临时文件原子替换，保留一份备份。读取失败时禁止写入，可重试读取或从已有备份恢复。恢复前会另存损坏的原文件。
+
 ## 连接远端 Hermes
 
 运行环境支持两种远端连接协议，添加环境时选择：
@@ -55,7 +65,7 @@ bash gradlew -PembeddedTermux=true -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:tes
 - **API Server（默认）**：填写服务根地址与 API Token。远端要求有效 HTTPS，保留 `/p/<profile>` 等路径前缀，不要在地址末尾添加 `/v1`；仅字面回环地址允许 HTTP。服务器需启用官方 API Server：`API_SERVER_ENABLED=true`、`API_SERVER_KEY=<随机密钥>`。推荐仅绑定回环，经可信私网或 HTTPS 代理接入。API 拥有终端和工具权限，请勿暴露给不可信用户。
 - **Dashboard**：连接可访问的 Hermes Dashboard 根地址；使用 Bearer Token，或在连接页用账号密码登录。密码只用于当次登录，不保存；Dashboard 会话 Cookie 由 Android Keystore 加密保存。客户端使用 Dashboard REST 与 JSON-RPC WebSocket，认证票据和凭据不跟随重定向。
 
-两种模式均要求 HTTPS，只有字面回环地址允许 HTTP。会话历史、消息草稿和运行恢复状态按“连接环境 + Hermes Profile”隔离；聊天历史加密后保存在应用私有目录。切换服务器或 Profile 时不会混用身份或笔记，不会自动重放 Dashboard 的消息提交。Dashboard 提交结果不确定时，只能恢复原会话并核实服务端状态；API Server 的 Runs API 使用原幂等键确认，不创建第二个任务。断网不代表服务端任务已停止。
+两种模式均要求 HTTPS，只有字面回环地址允许 HTTP。会话历史、消息草稿和运行恢复状态按“连接环境 + Hermes Profile”隔离；聊天历史加密后保存在应用私有目录。切换服务器或 Profile 时不会混用身份或笔记，不会自动重放 Dashboard 的消息提交。Dashboard 提交结果不确定时，只能恢复原会话并核实服务端状态；API Server 若在首次提交时明确拒绝请求（例如 HTTP 400），应用会解除锁定并恢复草稿。超时或未收到任务编号时，先核实原会话。只有原连接身份保持一致、服务器仍支持持久幂等键且保护期充足，才允许使用原键重试。手动解除锁定不会再发消息，也不会取消服务器上的任务。断网不代表服务端任务已停止。
 
 模型选项、技能与定时任务从当前服务器刷新。接口不支持或权限不足会明确报告，不退回模拟数据。Dashboard 模式使用 WebSocket 处理实时聊天、审批和重连事件；API Server 模式继续使用 Runs API 与 SSE。长期记忆管理、账号计费、语音、应用授权、设备配对、公开分享与手机推送尚未接入；本地记忆笔记不会自动上传。
 

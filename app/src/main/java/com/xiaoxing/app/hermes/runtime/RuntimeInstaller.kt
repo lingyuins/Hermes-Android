@@ -13,7 +13,7 @@ object RuntimeInstaller {
         IllegalStateException("SHA-256 mismatch for $kind/$abi/$file")
 
     class InsufficientSpace(val need: Long, val free: Long) :
-        IllegalStateException("insufficient space: need $need, free $free")
+        IllegalStateException("存储空间不足，预计需要 ${(need + 1048575) / 1048576} MiB，剩余 ${free / 1048576} MiB")
 
     fun verifySha256(abi: String, kind: String, file: String, input: InputStream, manifest: RuntimeManifest) {
         val expected = when (kind) {

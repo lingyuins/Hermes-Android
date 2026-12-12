@@ -202,6 +202,43 @@ class GatewayLifecycleTest {
         assertFalse(statuses.last().running)
     }
 
+    @Test fun unexpectedExitClearsOwnershipAndNotifiesOnce() {
+        val engine = FakeEngine()
+        val done = CountDownLatch(1)
+        val life = GatewayLifecycle(engine, { statuses += it }, monitorMs = 5, onUnexpectedExit = { done.countDown() })
+        lifecycles += life
+        assertTrue(life.start(token).get(5, TimeUnit.SECONDS))
+        engine.processes.single().exitSilently()
+        assertTrue(done.await(2, TimeUnit.SECONDS))
+        assertEquals(LocalPhase.Failed, statuses.last().phase)
+        assertTrue(statuses.last().error!!.contains("退出码"))
+        assertEquals("clear", engine.events.last())
+        assertTrue(life.start(token).get(5, TimeUnit.SECONDS))
+        assertEquals(2, engine.startCount)
+    }
+
+    @Test fun sustainedHealthLossStopsOwnedGateway() {
+        val engine = FakeEngine()
+        val done = CountDownLatch(1)
+        val life = GatewayLifecycle(engine, { statuses += it }, monitorMs = 5, probeEvery = 1,
+            onUnexpectedExit = { done.countDown() })
+        lifecycles += life
+        assertTrue(life.start(token).get(5, TimeUnit.SECONDS))
+        engine.healthy = false
+        assertTrue(done.await(2, TimeUnit.SECONDS))
+        assertTrue(engine.processes.single().destroyed.get())
+        assertEquals(LocalPhase.Failed, statuses.last().phase)
+        assertTrue(engine.events.count { it == "health" } >= 4)
+    }
+
+    @Test fun failedInstallDoesNotLaunchGateway() {
+        val engine = FakeEngine()
+        val life = newLifecycle(engine)
+        assertFalse(life.installAndStart(token, { error("disk full") }, {}).get(5, TimeUnit.SECONDS))
+        assertEquals(0, engine.startCount)
+        assertEquals(LocalPhase.Failed, statuses.last().phase)
+    }
+
     private class FakeEngine : GatewayLifecycle.GatewayEngine {
         val events = Collections.synchronizedList(mutableListOf<String>())
         val processes = Collections.synchronizedList(mutableListOf<FakeProcess>())

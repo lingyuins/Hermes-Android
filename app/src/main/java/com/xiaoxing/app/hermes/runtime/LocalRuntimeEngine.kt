@@ -5,7 +5,6 @@ import android.os.Build
 import com.xiaoxing.app.BuildConfig
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.channels.FileLock
@@ -19,6 +18,7 @@ import java.nio.channels.FileLock
 class LocalRuntimeEngine(private val context: Context) {
     val layout = LocalRuntimeLayout(context.filesDir)
 
+    private val transaction = RuntimeTransaction(layout)
     private val manifest: RuntimeManifest by lazy {
         RuntimeManifest.fromJson(
             JSONObject(
@@ -34,7 +34,7 @@ class LocalRuntimeEngine(private val context: Context) {
             "设备 ABI 不受支持：${Build.SUPPORTED_ABIS.joinToString()}（仅支持 arm64-v8a、x86_64）",
         )
 
-    fun isInstalled(): Boolean = layout.installedMarker().isFile && layout.rootfs.isDirectory &&
+    fun isInstalled(): Boolean = !transaction.interrupted && layout.installedMarker().isFile && layout.rootfs.isDirectory &&
         (!BuildConfig.EMBEDDED_TERMUX || (installedVersion() == TermuxRuntime.VERSION && TermuxRuntime.ready(layout.rootfs)))
 
     fun apiOnly(): Boolean = BuildConfig.EMBEDDED_TERMUX && File(layout.home, ".xiaoxing-api-only").isFile
@@ -46,19 +46,11 @@ class LocalRuntimeEngine(private val context: Context) {
     fun logTail(lines: Int = 50): List<String> =
         (if (BuildConfig.EMBEDDED_TERMUX) tail("check.log", 15) else emptyList()) + tail("gateway.log", lines)
 
-    private fun tail(name: String, lines: Int): List<String> =
-        File(layout.logs, name).takeIf { it.isFile }
-            ?.let { file ->
-                java.io.RandomAccessFile(file, "r").use { reader ->
-                    val size = minOf(reader.length(), 64L * 1024).toInt()
-                    val offset = reader.length() - size
-                    reader.seek(offset)
-                    val bytes = ByteArray(size)
-                    reader.readFully(bytes)
-                    String(bytes, Charsets.UTF_8).lines().drop(if (offset > 0) 1 else 0)
-                        .filter { it.isNotBlank() }.takeLast(lines).map { LocalRuntimeStatus.redact(it).take(1200) }
-                }
-            }.orEmpty()
+    private fun tail(name: String, lines: Int) = try {
+        RuntimeLog.tail(File(layout.logs, name), lines)
+    } catch (_: java.io.IOException) {
+        emptyList<String>() // The writer may rotate the file between the existence check and open.
+    }
 
     /**
      * 下载 + 校验 + 解压 + 安装 Hermes。全过程在 [report] 中报告阶段与进度。
@@ -69,57 +61,64 @@ class LocalRuntimeEngine(private val context: Context) {
         layout.ensureDirs()
         val abi = abi()
         withLock {
+            transaction.recover()
             if (BuildConfig.EMBEDDED_TERMUX) {
                 require(abi == "arm64-v8a") { "原生版需要 ARM64 设备" }
                 installTermux(token, report)
                 return@withLock
             }
             if (isInstalled() && installedVersion() == manifest.runtimeVersion) {
-                if (!proot.ready()) extractProot(abi, report)
+                if (!proot.ready()) repairProot(abi, token, report) else configure(token)
                 report(LocalPhase.WaitingModel, "已安装 ${manifest.runtimeVersion}")
                 return@withLock
             }
-            layout.staging.deleteRecursively()
+            removeTree(layout.staging)
             check(layout.staging.mkdirs()) { "cannot create runtime staging directory" }
-            var swapped = false
             try {
                 val rootfsSpec = manifest.prebuiltRootfs
                     ?: throw IllegalStateException("此 APK 未绑定已发布的预制 rootfs；请使用运行时发布工作流生成的 APK")
                 val archive = rootfsSpec.archives.getValue(abi)
+                val remaining = remainingBytes(archive.file, archive.bytes)
+                val unpack = maxOf(1500L * 1024 * 1024, archive.bytes.coerceIn(0, 10_000_000_000L) * 3)
+                RuntimeInstaller.requireSpace(unpack + remaining, layout.root.usableSpace)
                 report(LocalPhase.Downloading, "下载预制 Hermes 运行环境")
                 val downloaded = fetch(archive.file, rootfsSpec.url(abi), archive.sha256, archive.bytes) { msg ->
                     report(LocalPhase.Downloading, msg)
                 }
-                extractProot(abi, report)
+                val staged = LocalRuntimeLayout(layout.staging)
+                staged.ensureDirs()
+                extractProot(abi, report, staged)
                 val candidate = File(layout.staging, "rootfs")
                 report(LocalPhase.Extracting, "校验并解压预制 rootfs")
                 downloaded.inputStream().use { RuntimeRootfsInstaller.extract(it, candidate) }
-                writeGuestConfig(token, rootfs = candidate)
                 File(candidate, ".xiaoxing-installed").writeText(manifest.runtimeVersion)
-                RuntimeInstaller.atomicSwap(candidate, layout.rootfs, layout.backup)
-                swapped = true
-                check(isInstalled() && installedVersion() == manifest.runtimeVersion) { "cannot verify activated runtime" }
-                swapped = false // The version marker moves atomically with the complete rootfs.
-                RuntimeInstaller.commitSwap(layout.backup)
+                configure(token, candidate, staged.proot) {
+                    check(installedVersion() == manifest.runtimeVersion && proot.ready()) { "运行时激活失败" }
+                    RuntimeRootfsInstaller.validate(layout.rootfs)
+                }
                 report(LocalPhase.WaitingModel, "安装完成")
-            } catch (failure: Throwable) {
-                if (swapped) RuntimeInstaller.rollbackSwap(layout.rootfs, layout.backup)
-                layout.staging.deleteRecursively()
-                throw failure
-            }
+            } finally { removeTree(layout.staging) }
         }
+    }
+
+    private fun remainingBytes(name: String, expected: Long): Long {
+        if (expected <= 0) return 512L * 1024 * 1024
+        val present = maxOf(File(cache(), name).length(), File(cache(), "$name.part").length())
+        return (expected - present).coerceAtLeast(0)
     }
 
     private fun installTermux(token: String, report: (LocalPhase, String) -> Unit) {
         if (isInstalled()) {
-            writeGuestConfig(token)
+            configure(token)
             report(LocalPhase.WaitingModel, "已安装 ${TermuxRuntime.VERSION}")
             return
         }
-        layout.staging.deleteRecursively()
+        removeTree(layout.staging)
         check(layout.staging.mkdirs()) { "无法创建原生运行时暂存目录" }
         try {
-            check(layout.root.usableSpace >= 1400L * 1024 * 1024) { "空间不足，请至少留出 1.5 GB" }
+            val remaining = if (BuildConfig.OFFLINE_TERMUX) 0L else TermuxRuntime.packages.sumOf { remainingBytes(it.file, it.bytes) }
+            RuntimeInstaller.requireSpace(1200L * 1024 * 1024 + remaining, layout.root.usableSpace)
+            val candidate = File(layout.staging, "rootfs").apply { check(mkdirs()) }
             for (pkg in TermuxRuntime.packages) {
                 val asset = "termux/${pkg.file}"
                 val archive = if (BuildConfig.OFFLINE_TERMUX) {
@@ -137,27 +136,22 @@ class LocalRuntimeEngine(private val context: Context) {
                 }
                 archive.use {
                     report(LocalPhase.Extracting, "解压 ${pkg.file}")
-                    ArchiveSupport.undeb(it, layout.staging)
+                    ArchiveSupport.undeb(it, candidate)
                 }
             }
             val script = context.assets.open("termux-hermes.sh").bufferedReader().use { it.readText() }
             val gateway = context.assets.open("termux-gateway.py").bufferedReader().use { it.readText() }
-            TermuxRuntime.prepare(layout.staging, script, gateway)
+            TermuxRuntime.prepare(candidate, script, gateway)
             report(LocalPhase.InstallingHermes, "自检 Bash、Python 和 Hermes API Server")
-            TermuxRuntime.probe(layout, layout.staging)
-            TermuxRuntime.relocate(layout.staging, layout.rootfs)
-            writeGuestConfig(token, rootfs = layout.staging)
-            File(layout.staging, ".xiaoxing-installed").writeText(TermuxRuntime.VERSION)
-            RuntimeInstaller.atomicSwap(layout.staging, layout.rootfs, layout.backup)
-            if (!isInstalled()) {
-                if (layout.backup.exists()) RuntimeInstaller.rollbackSwap(layout.rootfs, layout.backup)
-                else layout.rootfs.deleteRecursively()
-                error("原生运行时激活失败")
+            TermuxRuntime.probe(layout, candidate)
+            TermuxRuntime.relocate(candidate, layout.rootfs)
+            File(candidate, ".xiaoxing-installed").writeText(TermuxRuntime.VERSION)
+            configure(token, candidate) {
+                check(TermuxRuntime.ready(layout.rootfs) && installedVersion() == TermuxRuntime.VERSION) { "原生运行时激活失败" }
             }
-            RuntimeInstaller.commitSwap(layout.backup)
             report(LocalPhase.WaitingModel, "原生运行时自检通过")
         } finally {
-            layout.staging.deleteRecursively()
+            removeTree(layout.staging)
         }
     }
 
@@ -175,12 +169,15 @@ class LocalRuntimeEngine(private val context: Context) {
             return cached
         }
         cached.delete()
-        report("下载 $name")
-        download(url, cached, expectedBytes, progress)
-        if (!sha256(cached).equals(sha256, ignoreCase = true)) {
-            cached.delete()
+        val partial = File(cache(), "$name.part")
+        if (expectedBytes <= 0) partial.delete()
+        report(if (partial.length() > 0) "继续下载 $name" else "下载 $name")
+        RuntimeDownload.transfer(url, partial, expectedBytes, progress)
+        if (!sha256(partial).equals(sha256, ignoreCase = true)) {
+            partial.delete()
             throw RuntimeInstaller.ChecksumMismatch(abi(), "download", name)
         }
+        check(partial.renameTo(cached)) { "无法保存下载缓存" }
         return cached
     }
 
@@ -195,21 +192,29 @@ class LocalRuntimeEngine(private val context: Context) {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /** Write guest configuration into the active or staged rootfs without changing the user home. */
-    fun writeGuestConfig(token: String, provider: String = "", model: String = "", providerKey: String = "", rootfs: File = layout.rootfs) {
-        HermesInstaller.install(
-            rootfs = rootfs,
-            hermesHome = layout.home,
-            token = token,
-            provider = provider,
-            model = model,
-            providerKey = providerKey,
-            initialSchemaVersion = if (BuildConfig.EMBEDDED_TERMUX) TermuxRuntime.CONFIG_SCHEMA else null,
-            download = { target -> if (!BuildConfig.EMBEDDED_TERMUX) target.mkdirs() },
-        )
-        val envFile = File(layout.home, ".env")
-        envFile.setReadable(false, false)
-        envFile.setReadable(true, true)
+    fun writeGuestConfig(token: String, provider: String = "", model: String = "", providerKey: String = "") = withLock {
+        transaction.recover()
+        configure(token, provider = provider, model = model, providerKey = providerKey)
+    }
+
+    private fun configure(token: String, candidate: File? = null, stagedProot: File? = null,
+                          provider: String = "", model: String = "", providerKey: String = "", verify: () -> Unit = {}) {
+        val config = File(layout.root, "config.staging")
+        removeTree(config)
+        check(config.mkdir())
+        try {
+            for (name in listOf("config.yaml", ".env")) {
+                val file = File(layout.home, name)
+                if (file.exists()) file.copyTo(File(config, name))
+            }
+            HermesInstaller.install(
+                rootfs = candidate ?: layout.rootfs, hermesHome = config, token = token,
+                provider = provider, model = model, providerKey = providerKey,
+                initialSchemaVersion = if (BuildConfig.EMBEDDED_TERMUX) TermuxRuntime.CONFIG_SCHEMA else null,
+                download = {},
+            )
+            transaction.activate(candidate, stagedProot, config, verify)
+        } finally { removeTree(config) }
     }
 
     /** 启动网关：前台服务调用；阻塞直到健康检查通过或失败。 */
@@ -222,7 +227,7 @@ class LocalRuntimeEngine(private val context: Context) {
         } else {
             // 已安装设备可直接自动启动，未必再次进入 install()。
             if (!proot.ready()) withLock {
-                if (!proot.ready()) extractProot(abi()) { _, detail -> report(detail) }
+                if (!proot.ready()) repairProot(abi(), token) { _, detail -> report(detail) }
             }
             val script = "run-gateway.sh"
             File(layout.scripts, script).writeText(GuestScripts.runGateway())
@@ -231,10 +236,16 @@ class LocalRuntimeEngine(private val context: Context) {
         }
         builder.redirectErrorStream(true)
         val log = File(layout.logs, "gateway.log")
-        builder.redirectOutput(ProcessBuilder.Redirect.appendTo(log))
+
         if (!BuildConfig.EMBEDDED_TERMUX) report("启动 PRoot 进程")
         val process = builder.start()
-        layout.pidFile.writeText(pidOf(process).toString())
+        try {
+            RuntimeLog.pump(process, log)
+            layout.pidFile.writeText(pidOf(process).toString())
+        } catch (failure: Throwable) {
+            process.destroyForcibly()
+            throw failure
+        }
         return process
     }
 
@@ -251,9 +262,22 @@ class LocalRuntimeEngine(private val context: Context) {
     private fun healthCode(path: String): Int {
         val conn = URI("http://${ProotLauncher.HOST}:${ProotLauncher.PORT}$path").toURL()
             .openConnection() as HttpURLConnection
-        conn.connectTimeout = 3000; conn.readTimeout = 3000
+        conn.connectTimeout = 1500; conn.readTimeout = 1500
+        conn.instanceFollowRedirects = false
         return try {
-            conn.responseCode
+            val code = conn.responseCode
+            if (code != 200) return code
+            val bytes = ByteArray(4096)
+            val size = conn.inputStream.use { stream ->
+                var offset = 0
+                while (offset < bytes.size) {
+                    val count = stream.read(bytes, offset, bytes.size - offset)
+                    if (count < 0) break
+                    offset += count
+                }
+                offset
+            }
+            if (size < bytes.size && JSONObject(String(bytes, 0, size, Charsets.UTF_8)).optString("platform") == "hermes-agent") 200 else 503
         } finally {
             conn.disconnect()
         }
@@ -290,7 +314,19 @@ class LocalRuntimeEngine(private val context: Context) {
     // ---- Extract prebuilt runtime; package-manager writes stay in the release build environment. ----
 
 
-    private fun extractProot(abi: String, report: (LocalPhase, String) -> Unit) {
+    private fun repairProot(abi: String, token: String, report: (LocalPhase, String) -> Unit) {
+        transaction.recover()
+        removeTree(layout.staging)
+        RuntimeInstaller.requireSpace(32L * 1024 * 1024, layout.root.usableSpace)
+        val staged = LocalRuntimeLayout(layout.staging)
+        try {
+            staged.ensureDirs()
+            extractProot(abi, report, staged)
+            configure(token, stagedProot = staged.proot) { check(proot.ready()) }
+        } finally { removeTree(layout.staging) }
+    }
+
+    private fun extractProot(abi: String, report: (LocalPhase, String) -> Unit, target: LocalRuntimeLayout) {
         val debs = manifest.proot.debs.getValue(abi)
         report(LocalPhase.Downloading, "PRoot ${manifest.proot.version}")
         val files = debs.all.map { deb ->
@@ -298,7 +334,7 @@ class LocalRuntimeEngine(private val context: Context) {
             fetch(deb.file, url, deb.sha256, -1) { msg -> report(LocalPhase.Downloading, msg) }
         }
         report(LocalPhase.Extracting, "PRoot")
-        ProotFiles.install(layout, files)
+        ProotFiles.install(target, files)
     }
 
     private val proot = ProotFiles(layout.proot)
@@ -316,55 +352,10 @@ class LocalRuntimeEngine(private val context: Context) {
     }
 
 
-    private fun download(url: String, dest: File, expectedBytes: Long, progress: (Int) -> Unit) {
-        val conn = openFollowingRedirects(url)
-        try {
-            check(conn.responseCode == 200) { "HTTP ${conn.responseCode}: $url" }
-            val length = if (expectedBytes > 0) expectedBytes else conn.contentLength.toLong()
-            conn.inputStream.use { input ->
-                FileOutputStream(dest).use { out ->
-                    val buf = ByteArray(1 shl 16)
-                    var total = 0L
-                    while (true) {
-                        val n = input.read(buf); if (n < 0) break
-                        check(expectedBytes <= 0 || total + n <= expectedBytes) { "文件超出预期大小" }
-                        out.write(buf, 0, n); total += n
-                        if (length > 0) progress(((total * 100) / length).toInt())
-                    }
-                }
-            }
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    /**
-     * 打开连接并跟随重定向（GitHub release → CDN）。最多 5 跳；每跳都要求 HTTPS，
-     * 不降级到 HTTP。内容信任不依赖 URL：下载后由 manifest SHA-256 校验。
-     */
-    private fun openFollowingRedirects(url: String, hops: Int = 0): HttpURLConnection {
-        require(hops < 5) { "重定向过多：$url" }
-        val conn = URI(url).toURL().openConnection() as HttpURLConnection
-        conn.instanceFollowRedirects = false
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 30_000
-        return when (conn.responseCode) {
-            in 300..399 -> {
-                val location = conn.getHeaderField("Location")
-                    ?: throw IllegalStateException("HTTP ${conn.responseCode} 无 Location：$url")
-                conn.disconnect()
-                val next = URI(url).resolve(location).toASCIIString()
-                require(next.startsWith("https://")) { "拒绝非 HTTPS 重定向：$next" }
-                openFollowingRedirects(next, hops + 1)
-            }
-            else -> conn
-        }
-    }
-
     private fun <T> withLock(block: () -> T): T {
         layout.root.mkdirs()
         val channel = java.io.RandomAccessFile(layout.lock, "rw").channel
-        val lock: FileLock = channel.lock()
+        val lock: FileLock = try { channel.lock() } catch (e: Exception) { channel.close(); throw e }
         return try {
             block()
         } finally {

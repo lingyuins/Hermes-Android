@@ -5,6 +5,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RunPolicyTest {
+    @Test fun onlyDefinitiveErrorsUnlockAnInitialSubmission() {
+        for (code in listOf(400, 401, 403, 413, 422)) assertTrue(SubmissionPolicy.rejected(code))
+        for (code in listOf(408, 409, 429, 500, 502, 504)) assertFalse(SubmissionPolicy.rejected(code))
+    }
+
+    @Test fun replaysRequireOriginalAndCurrentProtection() {
+        val cap = JSONObject("""{"features":{"runs_idempotency":{"supported":true,"durable":true,"retention_seconds":120}}}""")
+        val ttl = SubmissionPolicy.retention(cap)
+        assertEquals(120000L, ttl)
+        val record = SubmissionPolicy.record(ttl, "scope", 100000, 1000)
+        fun safe(now: Long = 120000, elapsed: Long = 21000, scope: String = "scope", current: Long = ttl) =
+            SubmissionPolicy.canReplay(record, current, scope, now, elapsed)
+        assertTrue(safe())
+        assertFalse(safe(scope = "changed"))
+        assertFalse(safe(current = 65000))
+        assertFalse(safe(now = 160000, elapsed = 61000))
+        assertFalse(safe(now = 50000))
+        assertFalse(safe(elapsed = 500))
+        assertFalse(safe(elapsed = 50000))
+        assertFalse(SubmissionPolicy.canReplay(null, ttl, "scope", 120000, 21000))
+        cap.getJSONObject("features").getJSONObject("runs_idempotency").put("durable", false)
+        assertFalse(safe(current = SubmissionPolicy.retention(cap)))
+    }
+
     @Test fun ambiguousAndPendingSubmissionsCannotBeSentAgain() {
         for(status in listOf("unknown", "running", "queued", "stopping", "waiting_for_approval", "unrecognised_server_state")) {
             assertFalse(status, RunPolicy.canSend(status, false))

@@ -38,6 +38,7 @@ class HermesRuntimeService : Service() {
                 }
             },
             publish = ::onStatus,
+            onUnexpectedExit = { finishStop(runningStartId) },
             healthTimeoutMs = if (com.xiaoxing.app.BuildConfig.EMBEDDED_TERMUX) 180_000 else 60_000,
         )
     }
@@ -46,6 +47,7 @@ class HermesRuntimeService : Service() {
 
     @Volatile
     private var latestStartId = -1
+    @Volatile private var runningStartId = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -55,6 +57,14 @@ class HermesRuntimeService : Service() {
         synchronized(commandLock) {
             latestStartId = startId
             when (action) {
+                ACTION_INSTALL -> {
+                    ensureForeground("安装本机 Hermes")
+                    lifecycle.installAndStart(token, {
+                        engine.install(token) { phase, detail ->
+                            if (phase != LocalPhase.WaitingModel) onStatus(GatewayStatus(phase, detail))
+                        }
+                    }) { ok -> finishStart(startId, ok) }
+                }
                 ACTION_STOP -> {
                     ensureForeground("正在停止本机 Hermes")
                     lifecycle.stop { finishStop(startId) }
@@ -82,7 +92,7 @@ class HermesRuntimeService : Service() {
 
     /** 启动/重启失败且没有更新的命令在排队时，移除通知并停止服务；失败状态保留供页面重试。 */
     private fun finishStart(startId: Int, ok: Boolean) {
-        if (ok) return
+        if (ok) { runningStartId = startId; return }
         synchronized(commandLock) {
             if (startId != latestStartId) return // 有更新的 START/STOP/RESTART 在排队。
             if (lifecycle.isRunning()) return // 重启 token 无效等情况下保留运行中的实例。
@@ -116,6 +126,8 @@ class HermesRuntimeService : Service() {
         LocalPhase.Starting -> "正在启动：${status.detail.ifBlank { "启动网关" }.take(40)}"
         LocalPhase.Stopping -> "正在停止本机 Hermes"
         LocalPhase.Failed -> "启动失败：${(status.error ?: status.detail).take(60)}"
+        LocalPhase.Downloading, LocalPhase.Verifying, LocalPhase.Extracting, LocalPhase.InstallingHermes ->
+            "${status.phase.label} · ${status.detail.take(55)}"
         else -> "本机 Hermes 已停止"
     }
 
@@ -159,6 +171,7 @@ class HermesRuntimeService : Service() {
     }
 
     companion object {
+        const val ACTION_INSTALL = "com.xiaoxing.app.hermes.runtime.INSTALL"
         const val ACTION_START = "com.xiaoxing.app.hermes.runtime.START"
         const val ACTION_STOP = "com.xiaoxing.app.hermes.runtime.STOP"
         const val ACTION_RESTART = "com.xiaoxing.app.hermes.runtime.RESTART"
@@ -170,6 +183,10 @@ class HermesRuntimeService : Service() {
         const val EXTRA_ERROR = "error"
         private const val CHANNEL_ID = "hermes-runtime"
         private const val NOTIFICATION_ID = 8642
+
+        fun install(context: Context, token: String) {
+            context.startForegroundService(command(context, ACTION_INSTALL, token))
+        }
 
         fun start(context: Context, token: String) {
             context.startForegroundService(command(context, ACTION_START, token))

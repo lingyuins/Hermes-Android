@@ -10,6 +10,7 @@ internal class RemoteConnection(
     cookies: String,
     credentials: (String) -> Unit,
 ) : Closeable {
+    val submissionScope = SubmissionPolicy.identity(environment, token)
     private val api = if (environment.protocol == ConnectionProtocol.API_SERVER) HermesApi(environment.baseUrl, token) else null
     val dashboard = if (environment.protocol == ConnectionProtocol.DASHBOARD)
         DashboardClient(environment.baseUrl, token, cookies, environment.profile, credentials) else null

@@ -46,12 +46,19 @@ class TermuxRuntimeTest {
         assertThrows(IllegalStateException::class.java) { TermuxRuntime.prepare(work.root, "", "") }
     }
 
+    private fun tempConfig(layout: LocalRuntimeLayout): File {
+        val config = File(layout.root, "config.staging")
+        HermesInstaller.install(layout.staging, config, "1234567890123456", "", "", "",
+            initialSchemaVersion = TermuxRuntime.CONFIG_SCHEMA) {}
+        return config
+    }
+
     @Test fun realPackageExtractionAndActivation() {
         val assets = System.getenv("TERMUX_TEST_ASSETS")
         assumeNotNull(assets)
         val layout = LocalRuntimeLayout(work.root)
         layout.ensureDirs()
-        val dir = layout.staging.apply { mkdirs() }
+        val dir = File(layout.staging, "rootfs").apply { mkdirs() }
         for (pkg in TermuxRuntime.packages) {
             val file = File(assets, "termux/${pkg.file}")
             file.inputStream().use { TermuxRuntime.verify(pkg, it) }
@@ -60,7 +67,11 @@ class TermuxRuntimeTest {
         TermuxRuntime.prepare(dir, File("src/main/assets/termux-hermes.sh").readText(),
             File("src/main/assets/termux-gateway.py").readText())
         TermuxRuntime.relocate(dir, layout.rootfs)
-        RuntimeInstaller.atomicSwap(dir, layout.rootfs, layout.backup)
+        val config = tempConfig(layout)
+        RuntimeTransaction(layout).activate(dir, null, config) {
+            assertTrue(TermuxRuntime.ready(layout.rootfs))
+            assertTrue(File(layout.home, ".env").readText().contains("API_SERVER_HOST=127.0.0.1"))
+        }
         assertTrue(TermuxRuntime.ready(layout.rootfs))
         val prefix = File(TermuxRuntime.command(layout, layout.rootfs).environment().getValue("PREFIX"))
         assertTrue(File(prefix, "bin/sh").canExecute())

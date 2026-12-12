@@ -1,0 +1,45 @@
+package com.xiaoxing.app.data
+
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class NotebookFilesTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val note = Note(kind = NoteKind.MEMORY, title = "原笔记")
+    @Test fun unreadableLegacyDataNeverPermitsWrite() {
+        val repo = NotebookFiles(temp.root) { "[broken" }
+        assertThrows(Exception::class.java) { repo.load() }
+        assertThrows(IllegalStateException::class.java) { repo.save(listOf(note)) }
+        assertFalse(File(temp.root, "notes.json").exists())
+    }
+
+    @Test fun migrationCanRecoverBeforeFirstEdit() {
+        val raw = """[{"id":"1","kind":"IDEA","title":"旧笔记","body":"","updated":"yesterday","done":false}]"""
+        val repo = NotebookFiles(temp.root) { raw }
+        val notes = repo.load()
+        assertEquals("旧笔记", notes.single().title)
+        assertTrue(File(temp.root, "notes.json").delete())
+        assertThrows(IllegalStateException::class.java) { repo.load() }
+        assertEquals(notes, repo.recover())
+    }
+
+    @Test fun backupRecoveryPreservesOriginalAndBlocksStaleSaves() {
+        val repo = NotebookFiles(temp.root) { null }
+        repo.load()
+        repo.save(listOf(note))
+        val second = NotebookFiles(temp.root) { null }
+        second.load()
+        repo.save(emptyList())
+        assertThrows(IllegalStateException::class.java) { second.save(listOf(note)) }
+        val current = File(temp.root, "notes.json")
+        current.writeText("[] trailing")
+        assertThrows(Exception::class.java) { repo.load() }
+        assertThrows(IllegalStateException::class.java) { repo.save(emptyList()) }
+        assertEquals(listOf(note), repo.recover())
+        assertEquals(listOf(note), repo.load())
+        assertEquals("[] trailing", temp.root.listFiles()!!.single { it.name.startsWith("notes-damaged-") }.readText())
+    }
+}

@@ -3,7 +3,7 @@ package com.xiaoxing.app.hermes.runtime
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.concurrent.ExecutorService
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -27,6 +27,10 @@ class GatewayLifecycle(
     private val healthSliceMs: Long = 1_500,
     private val healthTimeoutMs: Long = 60_000,
     private val exitTimeoutMs: Long = 5_000,
+    private val monitorMs: Long = 1_000,
+    private val probeEvery: Int = 15,
+    private val onUnexpectedExit: () -> Unit = {},
+
 ) {
     interface GatewayEngine {
         fun startGateway(token: String, report: (String) -> Unit): Process
@@ -36,7 +40,7 @@ class GatewayLifecycle(
         fun clearOwnership() {}
     }
 
-    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+    private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "hermes-gateway-lifecycle").apply { isDaemon = true }
     }
 
@@ -51,6 +55,58 @@ class GatewayLifecycle(
 
     @Volatile
     private var lastStatus: GatewayStatus? = null
+
+    // Run the monitor on the command queue. A queued stop/restart always owns its own cleanup.
+    private var ticks = 0
+    private var misses = 0
+    private var runningGeneration = -1L
+
+    init {
+        executor.scheduleWithFixedDelay({ monitor() }, monitorMs, monitorMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun monitor() {
+        val process = owned ?: return
+        if (abandoned || runningGeneration != stopRequests.get()) return
+        val reason = when {
+            !alive(process) -> "网关意外退出，退出码 ${runCatching { process.exitValue() }.getOrNull() ?: "未知"}"
+            ++ticks < probeEvery -> return
+            else -> {
+                ticks = 0
+                if (runCatching { engine.awaitHealthy(healthSliceMs) }.getOrDefault(false)) {
+                    misses = 0
+                    return
+                }
+                if (++misses < 3) return
+                "网关连续三次健康检查失败"
+            }
+        }
+        if (abandoned || runningGeneration != stopRequests.get() || owned !== process) return
+        owned = null
+        if (alive(process)) terminate(process)
+        runCatching { engine.clearOwnership() }
+        if (!abandoned && runningGeneration == stopRequests.get()) {
+            emit(GatewayStatus(LocalPhase.Failed, error = reason))
+            onUnexpectedExit()
+        }
+    }
+
+    fun installAndStart(token: String, install: () -> Unit, onFinished: (Boolean) -> Unit): Future<Boolean> {
+        val generation = stopRequests.get()
+        return executor.submit(java.util.concurrent.Callable {
+            val ok = try {
+                if (!abandoned && generation == stopRequests.get() && !isRunning()) install()
+                startBlocking(token, generation)
+            } catch (t: Throwable) {
+                if (!abandoned && generation == stopRequests.get()) {
+                    emit(GatewayStatus(LocalPhase.Failed, error = "安装失败：${t.message ?: t.javaClass.simpleName}"))
+                }
+                false
+            }
+            onFinished(ok)
+            ok
+        })
+    }
 
     /**
      * 提交启动命令。返回的 Future 在命令真正执行完后完成（成功为 true）。
@@ -87,6 +143,7 @@ class GatewayLifecycle(
                 // 缺少有效 token 时不破坏正在运行的实例，也不把真实运行的实例降级为失败。
                 val current = owned
                 if (current != null && alive(current)) {
+                    runningGeneration = stopRequests.get()
                     emit(GatewayStatus(LocalPhase.Running, "已在运行", running = true))
                 } else if (!abandoned) {
                     emit(GatewayStatus(LocalPhase.Failed, error = "Token 无效，未执行重启"))
@@ -183,6 +240,9 @@ class GatewayLifecycle(
 
         return when (val health = awaitHealth(process, generation)) {
             Health.Healthy -> {
+                ticks = 0
+                misses = 0
+                runningGeneration = generation
                 emit(GatewayStatus(LocalPhase.Running, "就绪", running = true))
                 true
             }
@@ -239,7 +299,7 @@ class GatewayLifecycle(
                 false
             }
             if (abandoned || generation != stopRequests.get()) return Health.Aborted
-            if (healthy) return Health.Healthy
+            if (healthy && alive(process)) return Health.Healthy
         }
         return Health.Unhealthy("健康检查超时，网关未就绪")
     }

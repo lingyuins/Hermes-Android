@@ -83,11 +83,14 @@ object TermuxRuntime {
 
     fun probe(layout: LocalRuntimeLayout, dir: File) {
         val log = File(layout.logs, "check.log")
-        val proc = command(layout, dir).redirectOutput(log).start()
+        log.delete()
+        val proc = command(layout, dir).start()
+        val writer = RuntimeLog.pump(proc, log)
         try {
             check(proc.waitFor(120, TimeUnit.SECONDS)) { "原生运行时自检超时" }
+            writer.join(1000)
             check(proc.exitValue() == 0) {
-                val error = log.takeIf { it.exists() }?.readText()?.trim()?.takeLast(420).orEmpty()
+                val error = RuntimeLog.tail(log, 10).joinToString("\n").takeLast(420)
                 "原生自检失败（${proc.exitValue()}） ${LocalRuntimeStatus.redact(error)}"
             }
         } finally {

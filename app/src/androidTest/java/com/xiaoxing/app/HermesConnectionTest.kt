@@ -72,6 +72,29 @@ class HermesConnectionTest {
             server.close()
         }
     }
+    @Test fun explicitRejectionUnlocksAndRestoresDraft() {
+        val server = ContractServer(reject = true)
+        val app = instrumentation.targetContext.applicationContext as android.app.Application
+        val vm = onMain { HermesViewModel(app) }
+        val name = "reject-${UUID.randomUUID()}"
+        try {
+            onMain { vm.saveEnvironment(null, name, "http://127.0.0.1:${server.port}/p/mobile", "test-token", false); vm.connect() }
+            await { !vm.state.value.busy }
+            onMain { vm.send("hello") }
+            await { !vm.state.value.busy }
+            assertFalse(vm.state.value.pending)
+            assertTrue(vm.canSubmit())
+            assertEquals("hello", vm.state.value.draft)
+            assertTrue(vm.state.value.error.orEmpty().contains("400"))
+            val next = onMain { HermesViewModel(app) }
+            assertFalse(next.state.value.pending)
+            assertEquals("hello", next.state.value.draft)
+        } finally {
+            onMain { vm.state.value.environments.filter { it.name == name }.forEach { vm.remove(it.id) } }
+            server.close()
+        }
+    }
+
     private fun await(condition: () -> Boolean) {
         val end = System.currentTimeMillis() + 8000
         while(!condition() && System.currentTimeMillis() < end) Thread.sleep(25)
@@ -83,7 +106,7 @@ class HermesConnectionTest {
         return result!!.getOrThrow()
     }
 }
-private class ContractServer(private val dropAdmissionReply: Boolean = false) : AutoCloseable {
+private class ContractServer(private val dropAdmissionReply: Boolean = false, private val reject: Boolean = false) : AutoCloseable {
     private val socket = ServerSocket(0)
     val port = socket.localPort
     val admissions = AtomicInteger()
@@ -108,11 +131,12 @@ private class ContractServer(private val dropAdmissionReply: Boolean = false) : 
                     var type = "application/json"
                     val body = if(headers["authorization"] != "Bearer test-token") { code = 401; "{}" }
                     else when {
-                        path == "/p/mobile/v1/capabilities" -> """{"platform":"hermes-agent","features":{"run_submission":true,"run_stop":true,"run_events_sse":true},"endpoints":{"sessions":{}}}"""
+                        path == "/p/mobile/v1/capabilities" -> """{"platform":"hermes-agent","features":{"run_submission":true,"run_stop":true,"run_events_sse":true,"runs_idempotency":{"supported":true,"durable":true,"retention_seconds":3600}},"endpoints":{"sessions":{}}}"""
                         path == "/p/mobile/health/detailed" -> """{"status":"ok"}"""
                         path.startsWith("/p/mobile/api/sessions?") -> """{"data":[]}"""
                         path == "/p/mobile/api/sessions" -> """{"session":{"id":"api-test"}}"""
                         path.startsWith("/p/mobile/api/sessions/api-test/messages") -> """{"data":[{"id":"1","role":"user","content":"hello"}]}"""
+                        path == "/p/mobile/v1/runs" && reject -> { code = 400; "{}" }
                         path == "/p/mobile/v1/runs" -> {
                             idempotencyKey = headers["idempotency-key"].orEmpty()
                             if(keys.add(idempotencyKey)) {

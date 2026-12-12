@@ -42,7 +42,6 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private val store = EnvironmentStore(app)
     private val history = ChatHistoryStore(java.io.File(app.filesDir, "hermes-history"), store::encrypt, store::decrypt)
     private val engine = LocalRuntimeEngine(app)
-    private var localJob: Job? = null
     private val mutable = MutableStateFlow(HermesState())
     val state = mutable.asStateFlow()
     private var generation = 0
@@ -53,6 +52,13 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private var connection: RemoteConnection? = null
     private var pendingBody: JSONObject? = null
     private var pendingKey = ""
+    private var admission: JSONObject? = null
+    private var retention = 0L
+    private fun clearPending() {
+        pendingBody = null
+        pendingKey = ""
+        admission = null
+    }
     private var sessionOffset = 0
     private var messageOffset = 0
     private var persistedMessages: List<RemoteRow>? = null
@@ -76,7 +82,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                     runtimeVersion = if (installed) engine.installedVersion() else "")
             }
             loadLocalLog()
-            if (installed) GatewayStatusStore.status.value?.let(::applyGatewayStatus)
+            GatewayStatusStore.status.value?.let(::applyGatewayStatus)
             if (active?.local == true && installed) localStart()
         } catch (_: Exception) { change { it.copy(error = "无法读取安全配置，请重新配置环境") } }
     }
@@ -96,11 +102,12 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
     private fun scope(environment: Environment) = ChatScope(environment.id, environment.profile)
     private fun restore(environment: Environment?) {
-        pendingBody = null; pendingKey = ""
+        clearPending()
         if (environment == null) return
         val saved = store.state(environment.id, environment.profile)
         pendingBody = saved.optJSONObject("pending")
         pendingKey = saved.optString("key")
+        admission = saved.optJSONObject("admission")
         val session = saved.optString("session")
         change { it.copy(sessionId = session, runtimeSessionId = saved.optString("runtimeSession"),
             runId = saved.optString("run"), runStatus = saved.optString("status"), pending = pendingBody != null,
@@ -114,7 +121,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         val s = mutable.value
         s.active?.let { environment ->
             store.state(environment.id, JSONObject().put("session", s.sessionId).put("runtimeSession", s.runtimeSessionId)
-                .put("run", s.runId).put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey)
+                .put("run", s.runId).put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey).put("admission", admission)
                 .put("output", s.output).put("seq", s.lastSeq).put("epoch", s.replayEpoch).put("draft", s.draft)
                 .put("model", s.selectedModel).put("provider", s.selectedProvider)
                 .put("turn", s.streamTurn).put("gap", s.streamGap).put("segments", JSONObject(s.segmentOffsets)), environment.profile)
@@ -127,7 +134,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private fun persist(environment: Environment) {
         val s = mutable.value
         store.state(environment.id, JSONObject().put("session", s.sessionId).put("runtimeSession", s.runtimeSessionId)
-            .put("run", s.runId).put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey)
+            .put("run", s.runId).put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey).put("admission", admission)
             .put("output", s.output).put("seq", s.lastSeq).put("epoch", s.replayEpoch).put("draft", s.draft)
             .put("model", s.selectedModel).put("provider", s.selectedProvider)
             .put("turn", s.streamTurn).put("gap", s.streamGap).put("segments", JSONObject(s.segmentOffsets)), environment.profile)
@@ -209,6 +216,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun canSubmit(): Boolean = mutable.value.connected && !mutable.value.busy && RunPolicy.canSend(mutable.value.runStatus, mutable.value.pending)
     private fun detach() {
+        retention = 0
         generation++; checkpoint?.cancel(); operation?.cancel(); observer?.cancel()
         streamApi?.close(); streamApi = null; connection?.close(); connection = null
         bufferedEvents.clear(); resuming = false; sessionOffset = 0; messageOffset = 0; persistedMessages = null
@@ -277,6 +285,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             val cap = request(client, "GET", "v1/capabilities")
             require(cap.optString("platform") == "hermes-agent") { "此地址不是 Hermes API Server；Dashboard 请使用对应连接类型" }
+            retention = SubmissionPolicy.retention(cap)
             val f = cap.optJSONObject("features") ?: JSONObject()
             val ready = request(client, "GET", "health/detailed")
             change { it.copy(connected = true, features = f.keys().asSequence().filter { key -> f.optBoolean(key) }.toSet(),
@@ -354,35 +363,86 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         if (mutable.value.sessionId.isBlank()) createSession(client, text.take(40))
         val body = JSONObject().put("input", text).put("session_id", mutable.value.sessionId)
         if (mutable.value.selectedModel.isNotBlank()) body.put("model", mutable.value.selectedModel).put("provider", mutable.value.selectedProvider)
+        val before = mutable.value
         pendingBody = body; pendingKey = UUID.randomUUID().toString()
+        admission = if (client.dashboard == null) SubmissionPolicy.record(retention, client.submissionScope,
+            System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime()) else null
         change { it.copy(pending = true, runId = "", runStatus = "submitting", output = "",
             lastSeq = if (client.dashboard == null) -1 else it.lastSeq,
             draft = "", events = emptyList(), segmentOffsets = emptyMap(), streamTurn = "", streamGap = false) }
-        persist()
+        try {
+            persist()
+        } catch (failure: Exception) {
+            clearPending()
+            mutable.value = before
+            throw IllegalStateException("无法保存提交记录，消息未发送", failure)
+        }
         if (client.dashboard != null) {
             // Gateway prompt.submit has no durable idempotency key: never replay an ambiguous send.
             val params = JSONObject().put("session_id", mutable.value.runtimeSessionId).put("text", text)
             val result = rpc(client, "prompt.submit", params)
             val status = result.optString("status")
-            if (status == "streaming" || status == "queued" || status == "steered" || status == "redirected") { pendingBody = null; pendingKey = "" }
+            if (status == "streaming" || status == "queued" || status == "steered" || status == "redirected") { clearPending() }
             change { it.copy(runStatus = if (status.isNotBlank()) status else it.runStatus, pending = pendingBody != null) }
             persist()
         } else submit(client)
     }
-    private suspend fun submit(client: RemoteConnection) {
+    private suspend fun submit(client: RemoteConnection, replay: Boolean = false) {
         val body = pendingBody ?: return
-        val result = request(client, "POST", "v1/runs", body, pendingKey)
-        pendingBody = null
-        change { it.copy(runId = result.getString("run_id"), runStatus = result.optString("status", "running"), pending = false) }
-        persist(); observe()
+        val result = try {
+            request(client, "POST", "v1/runs", body, pendingKey)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            // Even a conclusive rejection of a replay says nothing about the original request.
+            if (!replay && failure is HermesApiException && SubmissionPolicy.rejected(failure.statusCode)) {
+                clearPending()
+                change { it.copy(pending = false, runStatus = "", runId = "",
+                    draft = it.draft.ifBlank { body.optString("input") }) }
+                persist()
+                error("服务器拒绝了本次提交（HTTP ${failure.statusCode}），请检查消息或认证后重试")
+            }
+            change { it.copy(runStatus = "unknown") }
+            persist()
+            throw failure
+        }
+        val id = (result.opt("run_id") as? String)?.takeIf { it.isNotBlank() }
+        if (id == null) {
+            change { it.copy(runStatus = "unknown") }
+            persist()
+            error("未收到任务编号，请核实服务端记录")
+        }
+        clearPending()
+        change { it.copy(runId = id, runStatus = result.optString("status").ifBlank { "running" }, pending = false) }
+        persist()
+        if (running()) observe() else refreshRun(client)
     }
     fun retrySubmission() = action { client ->
         require(pendingBody != null) { "没有待确认的提交" }
-        require(client.dashboard == null) { "Dashboard 无幂等重放保证，请恢复原会话核实，不会再次发送" }
+        require(client.dashboard == null) { "Dashboard 只恢复原会话，不会再次发送" }
         val cap = request(client, "GET", "v1/capabilities")
         require(cap.optString("platform") == "hermes-agent") { "此地址不是 Hermes API Server" }
-        submit(client)
+        require(pendingKey.isNotBlank() && pendingBody?.optString("session_id") == mutable.value.sessionId &&
+            SubmissionPolicy.canReplay(admission, SubmissionPolicy.retention(cap), client.submissionScope,
+                System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())) {
+            "无法确认原任务仍在幂等保护期内，未重发。请核实服务端记录后手动解除锁定。"
+        }
+        submit(client, replay = true)
     }
+
+    fun checkSubmissionHistory() = action { client ->
+        require(client.dashboard == null && pendingBody != null && mutable.value.sessionId.isNotBlank())
+        loadMessages(client)
+        change { it.copy(status = "已刷新原会话。没有回复也可能仍在执行，请核实后再解除锁定。") }
+    }
+
+    fun acknowledgeSubmission() {
+        val state = mutable.value
+        if (state.busy || !state.pending || state.active?.protocol != ConnectionProtocol.API_SERVER) return
+        clearPending()
+        change { it.copy(pending = false, runStatus = "", status = "已解除锁定，未重新发送") }
+        runCatching { persist() }.onFailure { change { it.copy(error = "解除锁定的状态无法保存") } }
+    }
+
     private suspend fun stopObserver() { streamApi?.close(); observer?.cancelAndJoin(); observer = null; streamApi = null }
     fun recover() = action { client ->
         if (client.dashboard != null) {
@@ -442,7 +502,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             val sameEpoch = previous.replayEpoch.isNotBlank() && previous.replayEpoch == cursor.optString("epoch") && !cursor.optBoolean("truncated")
             val inflight = snapshot.optJSONObject("inflight")
             val streaming = snapshot.optBoolean("running") || inflight?.optBoolean("streaming") == true
-            if (streaming) { pendingBody = null; pendingKey = "" }
+            if (streaming) { clearPending() }
             change { it.copy(runtimeSessionId = snapshot.getString("session_id"),
                 runStatus = if (streaming) "running" else if (it.pending) "unknown" else "completed", approval = null,
                 pending = if (streaming) false else it.pending,
@@ -453,7 +513,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                 val event = events.getJSONObject(i)
                 val type = event.optString("type")
                 if (type == "message.start" || type == "message.complete" || type == "message.done") {
-                    pendingBody = null; pendingKey = ""
+                    clearPending()
                 }
                 change { DashboardEvents.apply(it, type, event) }
             }
@@ -504,7 +564,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             val session = envelope.optString("session_id", envelope.optJSONObject("payload")?.optString("session_id").orEmpty())
             if (session.isBlank() || session == mutable.value.runtimeSessionId || session == mutable.value.sessionId) {
                 if (type == "message.start" || type == "message.complete" || type == "message.done") {
-                    pendingBody = null; pendingKey = ""
+                    clearPending()
                 }
                 change { DashboardEvents.apply(it, type, envelope) }
             }
@@ -521,7 +581,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun confirmDashboardOutcome() {
         if (mutable.value.active?.protocol != ConnectionProtocol.DASHBOARD || mutable.value.runStatus != "unknown") return
-        pendingBody = null; pendingKey = ""
+        clearPending()
         change { it.copy(pending = false, runStatus = "") }; persist()
     }
     fun stop() = action { client ->
@@ -610,18 +670,17 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         loadLocalLog()
-        if (installed) GatewayStatusStore.status.value?.let(::applyGatewayStatus)
+        GatewayStatusStore.status.value?.let(::applyGatewayStatus)
     }
 
     /** 应用前台服务发布的真实阶段；未知状态绝不映射为 Running。 */
     private fun applyGatewayStatus(status: GatewayStatus) {
         localStatus { current ->
-            val installing = current.phase in setOf(
-                LocalPhase.Downloading, LocalPhase.Verifying, LocalPhase.Extracting, LocalPhase.InstallingHermes,
-            )
-            if (installing && status.phase != LocalPhase.Failed) return@localStatus current
             when (status.phase) {
-                LocalPhase.Starting -> current.advance(LocalPhase.Starting, status.detail.ifBlank { "启动网关" })
+                LocalPhase.Downloading, LocalPhase.Verifying, LocalPhase.Extracting, LocalPhase.InstallingHermes ->
+                    current.advance(status.phase, status.detail).appendLog("${status.phase.label} · ${status.detail}")
+                LocalPhase.Starting -> current.copy(runtimeVersion = runCatching { engine.installedVersion() }.getOrDefault(""))
+                    .advance(LocalPhase.Starting, status.detail.ifBlank { "启动网关" })
                 LocalPhase.Running -> current.advance(LocalPhase.Running,
                     if (engine.apiOnly()) "API 兼容模式，仅提供本机 API，不运行定时调度和消息平台"
                     else status.detail.ifBlank { "就绪" })
@@ -631,41 +690,34 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                     else current.advance(LocalPhase.WaitingModel, status.detail.ifBlank { "已停止" })
                 LocalPhase.NotInstalled -> current.advance(LocalPhase.NotInstalled, status.detail)
                 LocalPhase.Failed -> current.fail(status.error ?: status.detail.ifBlank { "启动失败" })
-                else -> current
             }
         }
         if (status.phase == LocalPhase.Failed) loadLocalLog()
+        if (mutable.value.active?.local == true && status.phase in setOf(LocalPhase.Failed, LocalPhase.Stopping, LocalPhase.WaitingModel)) {
+            detach()
+            change { it.copy(connected = false, busy = false, features = emptySet(), status = status.error ?: "本机网关未连接") }
+        }
         if (BuildConfig.EMBEDDED_TERMUX && status.phase == LocalPhase.Running &&
             mutable.value.active?.local == true && !mutable.value.connected && !mutable.value.busy) connect()
     }
 
     /** 安装并启动本机 Hermes：下载/校验/解压/安装 → 前台服务启动。串行，失败 fail-closed。 */
     fun localInstall() {
-        if (localJob?.isActive == true) return
+        if (mutable.value.local.busy) return
         val env = mutable.value.active
         if (env == null || !env.local) { change { it.copy(error = "请先选择本机环境") }; return }
-        localJob = viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val token = store.token(env.id)
-                engine.install(token) { phase, detail ->
-                    localStatus { it.advance(phase, detail).appendLog("$phase: $detail") }
-                }
-                localStatus {
-                    it.copy(runtimeVersion = runCatching { engine.installedVersion() }.getOrDefault(it.runtimeVersion))
-                        .advance(LocalPhase.Starting, "启动网关")
-                        .appendLog("启动前台服务")
-                }
-                HermesRuntimeService.start(getApplication(), token)
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (t: Throwable) {
-                // NoClassDefFoundError 等 JVM Error 也要 fail-closed 到页面，不能让进程崩溃。
-                localStatus { it.fail(t.message ?: t.javaClass.simpleName).appendLog("失败：${t.javaClass.simpleName}: ${t.message}") }
-            }
+        val token = localToken(env) ?: return
+        localStatus { it.advance(LocalPhase.Verifying, "准备本机安装服务") }
+        try {
+            HermesRuntimeService.install(getApplication(), token)
+        } catch (failure: Exception) {
+            localStatus { it.fail("无法启动安装服务：${failure.message}") }
         }
     }
 
     /** 启动已安装的本机网关（打开小星时自动恢复也走这里）。未安装不启动。 */
     fun localStart() {
+        if (mutable.value.local.busy) return
         val env = mutable.value.active ?: return
         if (!env.local) return
         if (!runCatching { engine.isInstalled() }.getOrDefault(false)) {
@@ -730,7 +782,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        detach(); localJob?.cancel()
+        detach()
     }
 }
 private fun rows(array: JSONArray, convert: (JSONObject) -> RemoteRow): List<RemoteRow> = List(array.length()) { convert(array.getJSONObject(it)) }

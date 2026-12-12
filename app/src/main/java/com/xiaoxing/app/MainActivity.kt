@@ -69,6 +69,8 @@ private fun AppContent(vm: AppViewModel) {
     val hermes: HermesViewModel = viewModel()
     val remote by hermes.state.collectAsStateWithLifecycle()
     val notes by vm.notes.collectAsStateWithLifecycle()
+    val readFailed by vm.readFailed.collectAsStateWithLifecycle()
+    val hasBackup by vm.hasBackup.collectAsStateWithLifecycle()
     val ready by vm.ready.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
     val name by vm.name.collectAsStateWithLifecycle()
@@ -136,7 +138,7 @@ private fun AppContent(vm: AppViewModel) {
                 }, actions = {
                     if (route.isEmpty() && detail == null && editing == null) {
                         IconButton(onClick = { route = "search" }) { Text("⌕", fontSize = 28.sp) }
-                        if (tab != Tab.CHAT) IconButton(onClick = {
+                        if (ready && tab != Tab.CHAT) IconButton(onClick = {
                             editing = Note(kind = when(tab) { Tab.TODAY -> NoteKind.TASK; Tab.MEMORY -> NoteKind.MEMORY; else -> NoteKind.IDEA }, title = "")
                         }) { Text("+", fontSize = 28.sp) }
                     }
@@ -145,7 +147,7 @@ private fun AppContent(vm: AppViewModel) {
         bottomBar = {
             if (route.isEmpty() && editing == null && detail == null) Column(Modifier.imePadding()) {
                 Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { picker.launch(arrayOf("text/plain", "text/markdown")) }) { Text("+", fontSize = 26.sp) }
+                    if (ready) IconButton(onClick = { picker.launch(arrayOf("text/plain", "text/markdown")) }) { Text("+", fontSize = 26.sp) }
                     Field(if (tab == Tab.CHAT && remote.active != null) remote.draft else input,
                         { if (tab == Tab.CHAT && remote.active != null) hermes.setDraft(it) else input = it }, when(tab) {
                         Tab.CHAT -> "和小星说点什么…"; Tab.TODAY -> "添加今天的安排…"
@@ -153,7 +155,7 @@ private fun AppContent(vm: AppViewModel) {
                     }, Modifier.weight(1f))
                     IconButton(onClick = {
                         val text = if (tab == Tab.CHAT && remote.active != null) remote.draft else input
-                        if (text.isNotBlank() && ready && (tab != Tab.CHAT || remote.active == null || hermes.canSubmit())) {
+                        if (text.isNotBlank() && (if (tab == Tab.CHAT && remote.active != null) hermes.canSubmit() else ready)) {
                             if(tab == Tab.CHAT && remote.active != null) hermes.send(text.trim())
                             else {
                                 val kind = when(tab) { Tab.CHAT -> NoteKind.MESSAGE; Tab.TODAY -> NoteKind.TASK; Tab.MEMORY -> NoteKind.MEMORY; Tab.IDEA -> NoteKind.IDEA }
@@ -183,6 +185,14 @@ private fun AppContent(vm: AppViewModel) {
                 route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
                 route.isEmpty() && tab == Tab.CHAT && remote.active != null -> HermesChatPage(hermes)
                 route.isNotEmpty() -> SettingsPage(route, vm, notes, { route = it }, { notice = it })
+                readFailed -> Column(Modifier.padding(24.dp)) {
+                    Text("无法读取笔记，已暂停写入以保护原始数据。")
+                    TextButton(text = "重新读取", onClick = { vm.reload() })
+                    if (hasBackup) {
+                        Text("恢复会保留损坏文件。备份可能缺少最近一次修改。")
+                        TextButton(text = "恢复上一份备份", onClick = { vm.reload(recover = true) })
+                    }
+                }
                 !ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("正在打开你的笔记…") }
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     when(tab) {
