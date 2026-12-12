@@ -36,6 +36,7 @@ data class HermesState(
     val profiles: List<String> = emptyList(), val segmentOffsets: Map<String, Int> = emptyMap(),
     val streamTurn: String = "", val streamGap: Boolean = false,
     val hasOlderMessages: Boolean = false, val hasMoreSessions: Boolean = false,
+    val sentPrompt: SentPrompt? = null,
     val local: LocalRuntimeStatus = LocalRuntimeStatus())
 
 class HermesViewModel(app: Application) : AndroidViewModel(app) {
@@ -214,7 +215,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             }
         } catch (e: Exception) { change { it.copy(error = e.message ?: "保存环境失败") } }
     }
-    fun canSubmit(): Boolean = mutable.value.connected && !mutable.value.busy && RunPolicy.canSend(mutable.value.runStatus, mutable.value.pending)
+    fun canSubmit(): Boolean = mutable.value.canSwitchChat && "run_submission" in mutable.value.features
     private fun detach() {
         retention = 0
         generation++; checkpoint?.cancel(); operation?.cancel(); observer?.cancel()
@@ -309,7 +310,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     fun sessions(more: Boolean = false) = action { loadSessions(it, more) }
     private fun clearSession() {
         messageOffset = 0
-        change { it.copy(messages = emptyList(), runtimeSessionId = "", runId = "", runStatus = "", output = "", lastSeq = -1,
+        change { it.copy(sentPrompt = null, messages = emptyList(), runtimeSessionId = "", runId = "", runStatus = "", output = "", lastSeq = -1,
             replayEpoch = "", approval = null, events = emptyList(), hasOlderMessages = false, segmentOffsets = emptyMap(), streamTurn = "", streamGap = false) }
     }
     private suspend fun createSession(client: RemoteConnection, title: String) {
@@ -322,11 +323,11 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         persist()
     }
     fun newSession() = action { client ->
-        require(!mutable.value.pending && !running()) { "请先处理当前任务" }
+        require(mutable.value.taskSettled) { "请先处理当前任务" }
         persist(); stopObserver(); createSession(client, "小星对话"); loadSessions(client, false)
     }
     fun openSession(id: String) = action { client ->
-        require(!running() && !mutable.value.pending) { "请先处理当前任务" }
+        require(mutable.value.taskSettled) { "请先处理当前任务" }
         persist(); stopObserver(); clearSession()
         val env = mutable.value.active!!
         change { it.copy(sessionId = id, messages = history.load(scope(env), id)) }
@@ -349,7 +350,11 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         val stableOffset = if (paging?.optString("order") == "latest" && total >= 0) (total - offset - data.length()).coerceAtLeast(0) else offset
         val list = Transcript.rows(data, stableOffset)
         messageOffset = offset + data.length()
-        change { it.copy(messages = if (more) mergeHistory(list, it.messages) else list,
+        change { it.copy(
+            sentPrompt = it.sentPrompt?.takeIf { echo ->
+                more || list.isEmpty() || list.last().id == echo.previousRowId
+            },
+            messages = if (more) mergeHistory(list, it.messages) else list,
             hasOlderMessages = paging?.optString("order") == "latest" && (if (total >= 0) messageOffset < total else data.length() == 100)) }
         persist()
     }
@@ -358,7 +363,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     fun send(text: String) = action { client ->
         require(mutable.value.connected) { "请先测试连接" }
         require("run_submission" in mutable.value.features) { "此 Hermes 不支持提交任务" }
-        require(RunPolicy.canSend(mutable.value.runStatus, pendingBody != null)) { "当前任务尚未确认，请恢复或停止" }
+        require(mutable.value.taskSettled && pendingBody == null) { "当前任务尚未确认，请恢复或停止" }
         require(text.isNotBlank()) { "消息不能为空" }
         if (mutable.value.sessionId.isBlank()) createSession(client, text.take(40))
         val body = JSONObject().put("input", text).put("session_id", mutable.value.sessionId)
@@ -367,7 +372,8 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         pendingBody = body; pendingKey = UUID.randomUUID().toString()
         admission = if (client.dashboard == null) SubmissionPolicy.record(retention, client.submissionScope,
             System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime()) else null
-        change { it.copy(pending = true, runId = "", runStatus = "submitting", output = "",
+        change { it.copy(sentPrompt = SentPrompt(text, it.messages.lastOrNull()?.id),
+            pending = true, runId = "", runStatus = "submitting", output = "",
             lastSeq = if (client.dashboard == null) -1 else it.lastSeq,
             draft = "", events = emptyList(), segmentOffsets = emptyMap(), streamTurn = "", streamGap = false) }
         try {
@@ -396,7 +402,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             // Even a conclusive rejection of a replay says nothing about the original request.
             if (!replay && failure is HermesApiException && SubmissionPolicy.rejected(failure.statusCode)) {
                 clearPending()
-                change { it.copy(pending = false, runStatus = "", runId = "",
+                change { it.copy(sentPrompt = null, pending = false, runStatus = "", runId = "",
                     draft = it.draft.ifBlank { body.optString("input") }) }
                 persist()
                 error("服务器拒绝了本次提交（HTTP ${failure.statusCode}），请检查消息或认证后重试")
@@ -439,7 +445,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         val state = mutable.value
         if (state.busy || !state.pending || state.active?.protocol != ConnectionProtocol.API_SERVER) return
         clearPending()
-        change { it.copy(pending = false, runStatus = "", status = "已解除锁定，未重新发送") }
+        change { it.copy(sentPrompt = null, pending = false, runStatus = "", status = "已解除锁定，未重新发送") }
         runCatching { persist() }.onFailure { change { it.copy(error = "解除锁定的状态无法保存") } }
     }
 
@@ -582,7 +588,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     fun confirmDashboardOutcome() {
         if (mutable.value.active?.protocol != ConnectionProtocol.DASHBOARD || mutable.value.runStatus != "unknown") return
         clearPending()
-        change { it.copy(pending = false, runStatus = "") }; persist()
+        change { it.copy(sentPrompt = null, pending = false, runStatus = "") }; persist()
     }
     fun stop() = action { client ->
         require("run_stop" in mutable.value.features) { "服务不支持停止" }

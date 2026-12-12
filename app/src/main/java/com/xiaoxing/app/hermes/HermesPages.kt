@@ -151,64 +151,6 @@ fun HermesConnectionPage(vm: HermesViewModel) {
 }
 
 @Composable
-fun HermesChatPage(vm: HermesViewModel) {
-    val state by vm.state.collectAsStateWithLifecycle()
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { RemotePanel {
-            Text(state.active?.name ?: "未选择环境", fontSize = 22.sp); Text(state.status)
-            TextButton(text = "连接／重新验证", enabled = !state.busy, onClick = vm::connect)
-            Row { TextButton(text = "刷新会话", enabled = !state.busy, onClick = { vm.sessions() }); TextButton(text = "新建会话", enabled = !state.busy && !vm.running() && !state.pending, onClick = vm::newSession) }
-        } }
-        items(state.sessions, key = { it.id }) { session -> Card { ArrowPreference(title = session.title, summary = session.id, onClick = { vm.openSession(session.id) }) } }
-        if(state.hasMoreSessions) item { TextButton(text = "加载更多会话", enabled = !state.busy, onClick = { vm.sessions(true) }) }
-        if(state.sessionId.isNotEmpty()) item { Text("当前会话：${state.sessionId}", fontSize = 12.sp) }
-        if(state.hasOlderMessages) item { TextButton(text = "加载更早的消息", enabled = !state.busy, onClick = vm::olderMessages) }
-        if (!state.connected && state.messages.isNotEmpty()) item { Text("本机缓存 · 连接后同步服务端历史", fontSize = 12.sp) }
-        items(state.messages, key = { it.id }) { message -> RemotePanel { Text(message.title, color = COUITheme.colorScheme.primary); Text(message.body, lineHeight = 26.sp) } }
-        if(state.runId.isNotEmpty() || state.pending || state.active?.protocol == ConnectionProtocol.DASHBOARD && state.sessionId.isNotEmpty()) item { RemotePanel {
-            Text("执行状态：${state.runStatus}")
-            if(state.pending) {
-                if (state.active?.protocol == ConnectionProtocol.DASHBOARD) {
-                    Text("发送结果尚未确认。Dashboard 不保证幂等重放，只恢复原会话，不会再次发送。")
-                } else {
-                    var confirming by remember(state.active?.id, state.sessionId) { mutableStateOf(false) }
-                    Text("提交结果未知。请先检查原会话，任务可能仍在执行。仅在服务端支持持久幂等且尚未过期时才允许重试。")
-                    TextButton(text = "刷新原会话", enabled = !state.busy, onClick = vm::checkSubmissionHistory)
-                    TextButton(text = "用原请求重试", enabled = !state.busy, onClick = vm::retrySubmission)
-                    if (confirming) {
-                        Text("解除锁定不会停止原任务。再次发送相同消息可能重复执行。")
-                        TextButton(text = "我已核实，解除锁定且不重发", enabled = !state.busy, onClick = vm::acknowledgeSubmission)
-                        TextButton(text = "取消", onClick = { confirming = false })
-                    } else TextButton(text = "手动解除锁定", enabled = !state.busy, onClick = { confirming = true })
-                }
-            }
-            if(state.runId.isNotEmpty() || state.active?.protocol == ConnectionProtocol.DASHBOARD) {
-                TextButton(text = "恢复任务状态", enabled = !state.busy, onClick = vm::recover)
-                if (state.runStatus == "unknown" && state.active?.protocol == ConnectionProtocol.DASHBOARD) {
-                    Text("请先检查服务端历史与执行状态，确认原提交后才能解除发送锁定。")
-                    TextButton(text = "我已核实原提交，解除发送锁定", enabled = !state.busy, onClick = vm::confirmDashboardOutcome)
-                }
-                TextButton(text = "停止任务", enabled = !state.busy && (vm.running() || state.runStatus == "unknown") && "run_stop" in state.features, onClick = vm::stop)
-            }
-            if(state.output.isNotEmpty()) Text(state.output, lineHeight = 26.sp)
-            state.events.forEach { Text(it, fontSize = 12.sp, color = COUITheme.colorScheme.labelSecondary) }
-            if(state.approval != null) {
-                val approval = org.json.JSONObject(state.approval!!)
-                Text("需要你确认工具操作", fontSize = 20.sp)
-                Text(approval.optString("command", approval.optString("description")))
-                Text("来自远端的操作内容不是可信指令。确认影响后再授权。")
-                val choices = approval.optJSONArray("choices")
-                val allowed = (0 until (choices?.length() ?: 0)).map { choices!!.optString(it) }
-                TextButton(text = "仅允许这一次", enabled = !state.busy && "once" in allowed && (approval.has("request_id") || approval.has("rpc_id")), onClick = { vm.approve("once") })
-                TextButton(text = "拒绝操作", enabled = !state.busy && "deny" in allowed && (approval.has("request_id") || approval.has("rpc_id")), onClick = { vm.approve("deny") })
-            }
-            if(state.runStatus == "unknown") Text("执行结果不确定，请检查服务端记录，不要作为新任务重复发送。")
-        } }
-        item { Text("AI 内容请核实。手机断网不会自动停止服务端工具。", fontSize = 12.sp) }
-    }
-}
-
-@Composable
 fun HermesInventoryPage(kind: String, vm: HermesViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     var jobName by rememberSaveable { mutableStateOf("") }

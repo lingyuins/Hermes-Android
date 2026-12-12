@@ -9,7 +9,7 @@ class LocalRuntimePageTest {
     @get:Rule val app = createAndroidComposeRule<MainActivity>()
 
     @Test fun localEnvironmentShowsBuiltinRuntimePanel() {
-        app.onNodeWithText("⚙").performClick()
+        app.onNodeWithContentDescription("设置").performClick()
         app.onNodeWithText("配置 Hermes 服务").performScrollTo().performClick()
         if (BuildConfig.EMBEDDED_TERMUX) {
             app.onNodeWithText("本机 Hermes · Termux 原生版").performScrollTo().assertIsDisplayed()

@@ -64,6 +64,7 @@ private enum class Tab(val label: String, val symbol: String) {
     CHAT("聊天", "☏"), TODAY("Today", "▣"), MEMORY("记忆", "✧"), IDEA("灵感", "✦")
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppContent(vm: AppViewModel) {
     val hermes: HermesViewModel = viewModel()
@@ -78,6 +79,17 @@ private fun AppContent(vm: AppViewModel) {
     var tabName by rememberSaveable { mutableStateOf(Tab.CHAT.name) }
     val tab = Tab.valueOf(tabName)
     var route by rememberSaveable { mutableStateOf("") }
+    var fromChat by rememberSaveable { mutableStateOf(false) }
+    fun chatRoute(target: String) {
+        fromChat = true
+        route = target
+    }
+    fun navigateBack() {
+        if (fromChat || route == "settings") {
+            route = ""
+            fromChat = false
+        } else route = "settings"
+    }
     var editing by remember { mutableStateOf<Note?>(null) }
     var detail by remember { mutableStateOf<Note?>(null) }
     var input by rememberSaveable { mutableStateOf("") }
@@ -108,7 +120,7 @@ private fun AppContent(vm: AppViewModel) {
     }
     BackHandler(route.isNotEmpty() || detail != null || editing != null) {
         when { editing != null -> editing = null; detail != null -> detail = null
-            route == "settings" -> route = ""; else -> route = "settings" }
+            else -> navigateBack() }
     }
     val colors = COUITheme.colorScheme
     val view = LocalView.current
@@ -126,13 +138,17 @@ private fun AppContent(vm: AppViewModel) {
         tab == Tab.CHAT -> "小星"
         else -> tab.label
     }
+    val inChat = route.isEmpty() && editing == null && detail == null && tab == Tab.CHAT
+    var localChatDraft by rememberSaveable { mutableStateOf("") }
     Scaffold(
         topBar = {
-            TopAppBar(title = title, subtitle = if (route.isEmpty() && editing == null && detail == null && tab == Tab.CHAT) "你的生活搭子，随时都在" else "",
+            if (inChat) ChatHeader(remote, hermes, settings = { route = "settings" },
+                search = { chatRoute("search") }, environment = { chatRoute("service") })
+            else TopAppBar(title = title, subtitle = "",
                 navigationIcon = {
                     if (route.isNotEmpty() || editing != null || detail != null) IconButton(onClick = {
                         when { editing != null -> editing = null; detail != null -> detail = null
-                            route == "settings" -> route = ""; else -> route = "settings" }
+                            else -> navigateBack() }
                     }) { Text("‹", fontSize = 32.sp) }
                     else IconButton(onClick = { route = "settings" }) { Text("⚙", fontSize = 24.sp) }
                 }, actions = {
@@ -146,27 +162,34 @@ private fun AppContent(vm: AppViewModel) {
         },
         bottomBar = {
             if (route.isEmpty() && editing == null && detail == null) Column(Modifier.imePadding()) {
-                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (inChat) {
+                    ChatComposer(remote, hermes, ready, localChatDraft, { localChatDraft = it },
+                        save = {
+                            vm.save(Note(kind = NoteKind.MESSAGE, title = localChatDraft.trim()))
+                            localChatDraft = ""
+                        },
+                        importText = { picker.launch(arrayOf("text/plain", "text/markdown")) },
+                        model = { chatRoute("model") })
+                } else Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (ready) IconButton(onClick = { picker.launch(arrayOf("text/plain", "text/markdown")) }) { Text("+", fontSize = 26.sp) }
-                    Field(if (tab == Tab.CHAT && remote.active != null) remote.draft else input,
-                        { if (tab == Tab.CHAT && remote.active != null) hermes.setDraft(it) else input = it }, when(tab) {
-                        Tab.CHAT -> "和小星说点什么…"; Tab.TODAY -> "添加今天的安排…"
-                        Tab.MEMORY -> "记住一件小事…"; Tab.IDEA -> "想到什么，随手记…"
+                    Field(input, { input = it }, when(tab) {
+                        Tab.TODAY -> "添加今天的安排…"
+                        Tab.MEMORY -> "记住一件小事…"
+                        else -> "想到什么，随手记…"
                     }, Modifier.weight(1f))
                     IconButton(onClick = {
-                        val text = if (tab == Tab.CHAT && remote.active != null) remote.draft else input
-                        if (text.isNotBlank() && (if (tab == Tab.CHAT && remote.active != null) hermes.canSubmit() else ready)) {
-                            if(tab == Tab.CHAT && remote.active != null) hermes.send(text.trim())
-                            else {
-                                val kind = when(tab) { Tab.CHAT -> NoteKind.MESSAGE; Tab.TODAY -> NoteKind.TASK; Tab.MEMORY -> NoteKind.MEMORY; Tab.IDEA -> NoteKind.IDEA }
-                                vm.save(Note(kind = kind, title = input.trim()))
-                                if(kind == NoteKind.MESSAGE) notice = "当前使用本地笔记模式，消息未发送给 AI。"
+                        if (input.isNotBlank() && ready) {
+                            val kind = when(tab) {
+                                Tab.TODAY -> NoteKind.TASK
+                                Tab.MEMORY -> NoteKind.MEMORY
+                                else -> NoteKind.IDEA
                             }
+                            vm.save(Note(kind = kind, title = input.trim()))
                             input = ""
                         }
                     }) { Text("↑", color = colors.primary, fontSize = 26.sp) }
                 }
-                FloatingNavigationBar {
+                if (!inChat || !WindowInsets.isImeVisible) FloatingNavigationBar {
                     Tab.entries.forEach { target ->
                         FloatingNavigationBarItem(selected = tab == target, onClick = { tabName = target.name },
                             icon = when(target) { Tab.CHAT -> Icons.Outlined.ChatBubbleOutline; Tab.TODAY -> Icons.Outlined.CalendarToday; Tab.MEMORY -> Icons.Outlined.AutoAwesome; Tab.IDEA -> Icons.Outlined.Lightbulb },
@@ -183,7 +206,8 @@ private fun AppContent(vm: AppViewModel) {
                 route == "search" -> SearchPage(notes, { detail = it })
                 route == "service" -> HermesConnectionPage(hermes)
                 route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
-                route.isEmpty() && tab == Tab.CHAT && remote.active != null -> HermesChatPage(hermes)
+                inChat && (remote.active != null || ready) -> ChatPage(remote, hermes, name, notes,
+                    openNote = { detail = it }, environment = { chatRoute("service") })
                 route.isNotEmpty() -> SettingsPage(route, vm, notes, { route = it }, { notice = it })
                 readFailed -> Column(Modifier.padding(24.dp)) {
                     Text("无法读取笔记，已暂停写入以保护原始数据。")
@@ -196,18 +220,7 @@ private fun AppContent(vm: AppViewModel) {
                 !ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("正在打开你的笔记…") }
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     when(tab) {
-                        Tab.CHAT -> {
-                            item { Panel { Text("$name，你好。\n从现在起我就叫小星了。", fontSize = 21.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(10.dp)); Text("想安排事情、记下灵感，或者只是想说说话，随时来找我。", lineHeight = 27.sp) } }
-                            item { Panel {
-                                Text("从一件小事开始", fontSize = 17.sp, fontWeight = FontWeight.Medium)
-                                Entry("📅", "每天的安排，帮你理清楚", "先做什么，提前准备什么，一眼就清楚。") { tabName = Tab.TODAY.name }
-                                Entry("📡", "不错过你关心的重要资讯", "配置 Hermes 后接收你的早报与提醒。") { route = "service" }
-                                Entry("📝", "随手说，我帮你记下来", "琐事和灵感，随时找得到。") { tabName = Tab.IDEA.name }
-                                Entry("✧", "看看小星记得什么", "把值得记住的小事，好好收起来。") { tabName = Tab.MEMORY.name }
-                            } }
-                            items(notes.filter { it.kind == NoteKind.MESSAGE }, key = { it.id }) { note -> Panel { Text(note.title); Caption("${note.updated} · 仅本机保存"); TextButton(text = "查看消息", onClick = { detail = note }) } }
-                            item { Caption("内容由 AI 生成时请注意核实 · 当前未连接 AI") }
-                        }
+                        Tab.CHAT -> Unit // Rendered by ChatPage above.
                         Tab.TODAY -> {
                             item { Text(LocalDate.now().format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)), fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption("慢慢来，$name。今天也可以很从容。") }
                             item { Panel {
