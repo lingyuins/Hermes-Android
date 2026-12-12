@@ -81,8 +81,8 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 2 \
     && mkdir -p /opt/tools/python \
     && tar -xzf /tmp/python.tar.gz -C /opt/tools/python --strip-components=1 \
     && rm -f /tmp/python.tar.gz \
-    && test -x /opt/tools/python/bin/python3 \
-    && test "$(/opt/tools/python/bin/python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')" = "${PYTHON_VERSION%%+*}"
+    && test -x /opt/tools/python/bin/python3.14 \
+    && test "$(/opt/tools/python/bin/python3.14 -c 'import platform; print(platform.python_version())')" = "${PYTHON_VERSION%%+*}"
 
 WORKDIR /opt/hermes
 RUN git init -q . \
@@ -92,7 +92,7 @@ RUN git init -q . \
     && test "$(git rev-parse HEAD)" = "${HERMES_COMMIT}" \
     && echo "${HERMES_PM_LOCK_SHA256}  pnpm-lock.yaml" | sha256sum -c - \
     && uv lock --check \
-    && uv sync --locked --python /opt/tools/python/bin/python3 \
+    && uv sync --locked --python /opt/tools/python/bin/python3.14 \
     && test -x .venv/bin/hermes \
     && test "$(git rev-parse HEAD)" = "${HERMES_COMMIT}" \
     && echo "${HERMES_PM_LOCK_SHA256}  pnpm-lock.yaml" | sha256sum -c -

@@ -150,7 +150,7 @@ jobs:
             test -f "$file"
             gzip -t "$file"
             listing="$(tar -tzf "$file")"
-            for path in usr/bin/bash opt/tools/bin/uv opt/tools/python/bin/python3 opt/hermes/pyproject.toml opt/hermes/.venv/bin/hermes; do
+            for path in usr/bin/bash opt/tools/bin/uv opt/tools/python/bin/python3.14 opt/hermes/pyproject.toml opt/hermes/.venv/bin/hermes; do
               if ! grep -qxF "$path" <<<"$listing" && ! grep -qxF "./$path" <<<"$listing"; then
                 echo "::error::${file} is missing /${path}"
                 exit 1
@@ -160,7 +160,7 @@ jobs:
               echo "::error::${file} is missing Ubuntu's /bin -> /usr/bin symlink"
               exit 1
             fi
-            for path in usr/bin/bash opt/tools/bin/uv opt/tools/python/bin/python3 opt/hermes/.venv/bin/hermes; do
+            for path in usr/bin/bash opt/tools/bin/uv opt/tools/python/bin/python3.14 opt/hermes/.venv/bin/hermes; do
               if ! tar -tvzf "$file" | awk -v path="$path" '$1 ~ /^-rwx/ && ($NF == path || $NF == "./" path) { found=1 } END { exit !found }'; then
                 echo "::error::${file} path /${path} is not executable"
                 exit 1

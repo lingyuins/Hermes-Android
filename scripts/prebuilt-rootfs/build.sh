@@ -164,7 +164,7 @@ rm -f -- "$tmp_tar"
 tmp_tar=''
 
 listing="$(tar -tzf "$tmp_gz")"
-for path in usr/bin/bash opt/tools/bin/uv opt/tools/python/bin/python3 opt/hermes/pyproject.toml opt/hermes/.venv/bin/hermes; do
+for path in usr/bin/bash opt/tools/bin/uv opt/tools/python/bin/python3.14 opt/hermes/pyproject.toml opt/hermes/.venv/bin/hermes; do
     if ! grep -qxF "$path" <<<"$listing" && ! grep -qxF "./$path" <<<"$listing"; then
         die "rootfs archive is missing required path: /$path"
     fi
@@ -172,7 +172,7 @@ done
 if ! tar -tvzf "$tmp_gz" | grep -E '^l.*[[:space:]](\./)?bin -> usr/bin$' >/dev/null; then
     die "rootfs archive is missing Ubuntu's /bin -> /usr/bin symlink"
 fi
-for path in usr/bin/bash opt/tools/bin/uv opt/tools/python/bin/python3 opt/hermes/.venv/bin/hermes; do
+for path in usr/bin/bash opt/tools/bin/uv opt/tools/python/bin/python3.14 opt/hermes/.venv/bin/hermes; do
     if ! tar -tvzf "$tmp_gz" | awk -v path="$path" '$1 ~ /^-rwx/ && ($NF == path || $NF == "./" path) { found=1 } END { exit !found }'; then
         die "rootfs archive path is not executable: /$path"
     fi
