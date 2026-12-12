@@ -92,7 +92,7 @@ RUN git init -q . \
     && test "$(git rev-parse HEAD)" = "${HERMES_COMMIT}" \
     && echo "${HERMES_PM_LOCK_SHA256}  pnpm-lock.yaml" | sha256sum -c - \
     && uv lock --check \
-    && uv sync --locked --frozen --python /opt/tools/python/bin/python3 \
+    && uv sync --locked --python /opt/tools/python/bin/python3 \
     && test -x .venv/bin/hermes \
     && test "$(git rev-parse HEAD)" = "${HERMES_COMMIT}" \
     && echo "${HERMES_PM_LOCK_SHA256}  pnpm-lock.yaml" | sha256sum -c -
