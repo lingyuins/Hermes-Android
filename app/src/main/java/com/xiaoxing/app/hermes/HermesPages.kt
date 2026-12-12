@@ -1,6 +1,10 @@
 package com.xiaoxing.app.hermes
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.window.Dialog
+import com.xiaoxing.app.BuildConfig
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.*
@@ -48,7 +52,17 @@ fun HermesConnectionPage(vm: HermesViewModel) {
             if(confirmDelete == env.id) { Text("仅移除本机连接配置，不删除服务器数据。"); TextButton(text = "确认移除", onClick = { vm.remove(env.id); confirmDelete = null }) }
         } }
         item { TextButton(text = "添加远端环境", enabled = !state.busy, onClick = { editId = null; name = "我的 Hermes"; base = "https://"; token = ""; local = false; protocolName = ConnectionProtocol.API_SERVER.name; editing = true }, modifier = Modifier.fillMaxWidth()) }
-        item { TextButton(text = "添加本机环境", enabled = !state.busy, onClick = {
+        if (BuildConfig.EMBEDDED_TERMUX && state.environments.none { it.local }) item { RemotePanel {
+            Text("本机 Hermes · Termux 原生版", fontSize = 20.sp)
+            Text(if (BuildConfig.OFFLINE_TERMUX) "已内置 ARM64 运行时，无需另装 Termux。" else "首次联网下载约 198 MB，无需另装 Termux。")
+            Text("请预留 1.5 GB 空间，安装时保持应用在前台。使用在线模型仍需网络和密钥。", fontSize = 13.sp)
+            TextButton(text = "一键安装并启动", enabled = !state.busy && !state.local.busy, onClick = {
+                val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
+                vm.saveEnvironment(null, "本机 Hermes", LOCAL_HERMES_BASE, secret, true)
+                if (vm.state.value.active?.local == true && vm.state.value.local.phase == LocalPhase.NotInstalled) vm.localInstall()
+            })
+        } }
+        if (!BuildConfig.EMBEDDED_TERMUX) item { TextButton(text = "添加本机环境", enabled = !state.busy, onClick = {
             editId = null; name = "手机上的 Hermes"; base = LOCAL_HERMES_BASE; local = true
             val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
             token = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }; editing = true
@@ -63,7 +77,7 @@ fun HermesConnectionPage(vm: HermesViewModel) {
             if(local) Text("服务根地址：$LOCAL_HERMES_BASE（固定使用 http 回环、8642、无路径）", fontSize = 13.sp)
             else RemoteField(base, { base = it }, "服务根地址（不要追加 /v1）")
             RemoteField(token, { token = it }, if (editId != null) "新 Token（留空保留原值）" else if (protocolName == ConnectionProtocol.DASHBOARD.name && !local) "Bearer Token（账号登录可留空）" else "API Token", secret = true)
-            Text(if(local) "本机实例使用独立目录 ~/.hermes-xiaoxing，不修改现有 ~/.hermes。" else "只连接可信 Hermes。更换地址或协议请添加新环境；保存后可使用 Dashboard 账号登录。")
+            Text(if(local) "本机实例使用应用私有目录，配置与其他应用隔离。" else "只连接可信 Hermes。更换地址或协议请添加新环境；保存后可使用 Dashboard 账号登录。")
             TextButton(text = "保存环境", enabled = !state.busy, onClick = {
                 vm.clearError(); vm.saveEnvironment(editId, name, base, token, local, ConnectionProtocol.valueOf(protocolName))
                 if (vm.state.value.error == null) { token = ""; editing = false }
@@ -90,12 +104,14 @@ fun HermesConnectionPage(vm: HermesViewModel) {
             }
         } }
         if(state.active?.local == true) item { RemotePanel {
-            Text("本机 Hermes 运行时", fontSize = 20.sp)
+            Text(if (BuildConfig.EMBEDDED_TERMUX) "本机 Hermes · Termux 原生版" else "本机 Hermes 运行时", fontSize = 20.sp)
             Text("阶段：${state.local.phase.label}　${state.local.detail}")
             if(state.local.runtimeVersion.isNotBlank()) Text("运行时版本：${state.local.runtimeVersion}", fontSize = 13.sp)
             when(state.local.phase) {
-                LocalPhase.NotInstalled, LocalPhase.Failed ->
-                    TextButton(text = "安装并启动", enabled = !state.local.busy, onClick = vm::localInstall)
+                LocalPhase.NotInstalled, LocalPhase.Failed -> {
+                    TextButton(text = if (state.local.phase == LocalPhase.Failed) "重试安装并启动" else "安装并启动", enabled = !state.local.busy, onClick = vm::localInstall)
+                    if (state.local.runtimeVersion.isNotBlank()) TextButton(text = "配置模型提供商", onClick = { modelDialog = true })
+                }
                 LocalPhase.WaitingModel ->
                     Row { TextButton(text = "启动", onClick = vm::localStart); TextButton(text = "配置模型提供商", onClick = { modelDialog = true }) }
                 LocalPhase.Running ->
@@ -106,24 +122,29 @@ fun HermesConnectionPage(vm: HermesViewModel) {
                 Text("日志", fontSize = 16.sp)
                 state.local.log.takeLast(8).forEach { Text(it, fontSize = 12.sp, color = COUITheme.colorScheme.labelSecondary) }
             }
-            Text("首次下载包含 Hermes 和依赖的预制 Ubuntu rootfs，体积以发布包为准；校验完成后才激活，不在手机上运行 apt/dpkg。API 仅监听 127.0.0.1:8642，数据在应用私有目录。", fontSize = 13.sp)
+            if (BuildConfig.EMBEDDED_TERMUX) Text("Hermes 原生测试版 · 仅监听 127.0.0.1:8642。模型配置保存在应用私有目录，保存后请重启网关。", fontSize = 13.sp)
+            else Text("首次下载包含 Hermes 和依赖的预制 Ubuntu rootfs，体积以发布包为准；校验完成后才激活，不在手机上运行 apt/dpkg。API 仅监听 127.0.0.1:8642，数据在应用私有目录。", fontSize = 13.sp)
         } }
     }
     if(modelDialog) {
         var provider by rememberSaveable { mutableStateOf("") }
         var model by rememberSaveable { mutableStateOf("") }
         var providerKey by remember { mutableStateOf("") }
-        RemotePanel {
-            Text("配置模型提供商", fontSize = 20.sp)
-            RemoteField(provider, { provider = it }, "Provider（如 openai、anthropic）")
-            RemoteField(model, { model = it }, "模型名（如 gpt-4.1）")
-            RemoteField(providerKey, { providerKey = it }, "Provider API Key", secret = true)
-            Text("Key 仅写入应用私有目录下的 Hermes 配置，不进入日志。", fontSize = 13.sp)
-            Row {
-                TextButton(text = "保存", enabled = provider.isNotBlank() && model.isNotBlank() && providerKey.isNotBlank(), onClick = {
-                    vm.localConfigureModel(provider, model, providerKey); providerKey = ""; modelDialog = false
-                })
-                TextButton(text = "取消", onClick = { providerKey = ""; modelDialog = false })
+        Dialog(onDismissRequest = { modelDialog = false }) {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                RemotePanel {
+                    Text("配置模型提供商", fontSize = 20.sp)
+                    RemoteField(provider, { provider = it }, "Provider（如 openai、anthropic）")
+                    RemoteField(model, { model = it }, "模型名（如 gpt-4.1）")
+                    RemoteField(providerKey, { providerKey = it }, "Provider API Key", secret = true)
+                    Text("Key 仅写入应用私有目录下的 Hermes 配置，不进入日志。", fontSize = 13.sp)
+                    Row {
+                        TextButton(text = "保存", enabled = provider.isNotBlank() && model.isNotBlank() && providerKey.isNotBlank(), onClick = {
+                            vm.localConfigureModel(provider, model, providerKey); providerKey = ""; modelDialog = false
+                        })
+                        TextButton(text = "取消", onClick = { providerKey = ""; modelDialog = false })
+                    }
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 package com.xiaoxing.app.hermes
 
 import android.app.Application
+import com.xiaoxing.app.BuildConfig
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.xiaoxing.app.hermes.runtime.GatewayStatus
@@ -90,7 +91,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private fun loadLocalLog() {
         viewModelScope.launch(Dispatchers.IO) {
             val log = runCatching { engine.logTail() }.getOrDefault(emptyList())
-            localStatus { it.copy(log = log) }
+            if (log.isNotEmpty()) localStatus { if (it.busy) it else it.copy(log = log) }
         }
     }
     private fun scope(environment: Environment) = ChatScope(environment.id, environment.profile)
@@ -223,7 +224,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         try { restore(mutable.value.active) } catch (_: Exception) { change { it.copy(error = "恢复环境失败") } }
         syncLocalRuntime()
         if (mutable.value.active?.local == true && engine.isInstalled()) localStart()
-        else if (reconnect && id != null) connect()
+        else if (reconnect && id != null && mutable.value.active?.local != true) connect()
     }
     fun switchProfile(profile: String) {
         val env = mutable.value.active ?: return
@@ -621,7 +622,9 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             if (installing && status.phase != LocalPhase.Failed) return@localStatus current
             when (status.phase) {
                 LocalPhase.Starting -> current.advance(LocalPhase.Starting, status.detail.ifBlank { "启动网关" })
-                LocalPhase.Running -> current.advance(LocalPhase.Running, status.detail.ifBlank { "就绪" })
+                LocalPhase.Running -> current.advance(LocalPhase.Running,
+                    if (engine.apiOnly()) "API 兼容模式，仅提供本机 API，不运行定时调度和消息平台"
+                    else status.detail.ifBlank { "就绪" })
                 LocalPhase.Stopping -> current.advance(LocalPhase.Stopping, status.detail.ifBlank { "正在停止" })
                 LocalPhase.WaitingModel ->
                     if (status.running) current
@@ -631,6 +634,9 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                 else -> current
             }
         }
+        if (status.phase == LocalPhase.Failed) loadLocalLog()
+        if (BuildConfig.EMBEDDED_TERMUX && status.phase == LocalPhase.Running &&
+            mutable.value.active?.local == true && !mutable.value.connected && !mutable.value.busy) connect()
     }
 
     /** 安装并启动本机 Hermes：下载/校验/解压/安装 → 前台服务启动。串行，失败 fail-closed。 */
