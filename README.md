@@ -13,6 +13,30 @@
 
 APK：`app/build/outputs/apk/debug/app-debug.apk`。
 
+## 方案 B · Termux 原生测试版
+
+`com.xiaoxing.app.nativebeta` 与默认版本独立安装。仅支持 ARM64，沿用 targetSdk 28 的侧载模式。原生版使用 Termux 的 Bash 5.3.20 和 Hermes 0.23.6 canary（20261204T064749Z）自带的 Bionic Python、Node 和动态库。该版本只提供 Hermes 所需的精简环境，没有完整的 Termux 终端、apt 或 Ubuntu。原有 PRoot 版本仍是无参数构建的默认目标。两个版本不能同时占用 8642 端口。
+
+在“运行环境”点“一键安装并启动”。首次安装预留至少 1.5 GB 空间，保持应用在前台。启动后配置模型提供商、模型和密钥，重启本机网关。离线版只免去运行时下载，云端模型需要网络。出现故障时可在“诊断日志”查看自检及网关输出。测试版避免使用生产密钥，卸载会删除此包名下的数据。
+
+启动脚本先检查应用私有目录能否创建 Unix 控制套接字。可用时运行完整的 `hermes gateway run`。如果系统拒绝或不支持该操作，自动切换到 Hermes 自带的 APIServerAdapter，仅开启经过身份验证的本机 HTTP API。兼容模式不启动定时任务调度、消息平台和会话控制服务，详细健康状态可能显示 `degraded`。其他启动错误照常报告，保留错误原因。
+
+轻量版在手机上下载两个固定版本的包并核对 SHA-256。
+
+```bash
+bash gradlew -PembeddedTermux=true :app:assembleDebug
+```
+
+离线版将相同的两个包原样放入 APK。请使用独立的空目录作为输入，避免额外打包无关文件。以下命令会运行真实归档解压测试，未设置 TERMUX_TEST_ASSETS 时该项测试跳过。
+
+```bash
+export TERMUX_TEST_ASSETS="$(mktemp -d)"
+bash scripts/termux-assets.sh "$TERMUX_TEST_ASSETS"
+bash gradlew -PembeddedTermux=true -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:testDebugUnitTest :app:assembleDebug
+```
+
+启动脚本位于 `app/src/main/assets/termux-hermes.sh`。安装器重定位 venv，执行 Bash、Python、TLS、SQLite、aiohttp 与 Hermes 导入自检，通过后才切换目录。前台服务启动网关并等待本机健康检查，令牌通过环境变量传递。更新运行时时需同步更新 TermuxRuntime 的包校验值、配置版本、Python 路径和下载脚本。
+
 ## 已有页面与交互
 
 - 聊天：本地文字记录，或连接 Hermes 后使用真实会话、流式回复、工具进度与审批、停止和恢复。
