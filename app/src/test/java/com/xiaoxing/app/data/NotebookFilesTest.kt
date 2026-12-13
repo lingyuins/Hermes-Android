@@ -9,6 +9,22 @@ import org.junit.rules.TemporaryFolder
 class NotebookFilesTest {
     @get:Rule val temp = TemporaryFolder()
     private val note = Note(kind = NoteKind.MEMORY, title = "原笔记")
+
+    @Test fun chatReplyCanBeSavedAsMemoryWithItsSource() {
+        val repository = NotebookFiles(temp.root) { null }
+        repository.load()
+        val content = "选择偏好\n\n我喜欢安静的工作空间。"
+        val note = requireNotNull(memoryFromMessage(content, "小星回复"))
+        repository.save(listOf(note))
+
+        val saved = NotebookFiles(temp.root) { null }.load().single()
+
+        assertEquals(NoteKind.MEMORY, saved.kind)
+        assertEquals("选择偏好", saved.title)
+        assertEquals("来源 · 小星回复\n\n$content", saved.body)
+        assertNull(memoryFromMessage("  \n", "我说"))
+    }
+
     @Test fun datedTasksSurviveRestartAndUndatedTasksRemainAccessible() {
         val repo = NotebookFiles(temp.root) {
             """[{"id":"1","kind":"TASK","title":"旧待办","body":"","updated":"yesterday","done":false}]"""

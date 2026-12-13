@@ -101,4 +101,36 @@ class LocalModelsTest {
             assertEquals(2, server.requestCount)
         }
     }
+
+    @Test fun inferenceTestUsesEachProtocolAndNeverReturnsSecret() {
+        for ((mode, path, body) in listOf(
+            Triple("chat_completions", "/prefix/v1/chat/completions", """{"choices":[{"message":{"content":"OK"}}]}"""),
+            Triple("codex_responses", "/prefix/v1/responses", """{"output_text":"OK"}"""),
+            Triple("anthropic_messages", "/prefix/v1/messages", """{"content":[{"type":"text","text":"OK"}]}"""),
+        )) {
+            MockWebServer().use { server ->
+                server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody(body))
+                val endpoint = ModelEndpoint("demo", "demo-model", server.url("/prefix/v1").toString(), mode)
+                val result = LocalModels.testInference(endpoint, "test-secret")
+                assertEquals("demo-model", result.model)
+                assertEquals("OK", result.reply)
+                assertTrue(result.elapsedMs > 0)
+                val request = server.takeRequest()
+                assertEquals(path, request.path)
+                val requestBody = org.json.JSONObject(request.body.clone().readUtf8())
+                assertFalse(requestBody.toString().contains("test-secret"))
+                assertEquals("Reply with OK.", if (mode == "codex_responses") requestBody.getString("input")
+                    else requestBody.getJSONArray("messages").getJSONObject(0).getString("content"))
+                if (mode == "anthropic_messages") {
+                    assertEquals("test-secret", request.getHeader("x-api-key"))
+                    assertNull(request.getHeader("Authorization"))
+                    assertEquals("2023-06-01", request.getHeader("anthropic-version"))
+                } else assertEquals("Bearer test-secret", request.getHeader("Authorization"))
+                if (mode == "chat_completions" || mode == "anthropic_messages") {
+                    assertEquals(16, requestBody.getInt("max_tokens"))
+                } else assertEquals(16, requestBody.getInt("max_output_tokens"))
+                assertEquals(false, requestBody.optBoolean("stream", false))
+            }
+        }
+    }
 }

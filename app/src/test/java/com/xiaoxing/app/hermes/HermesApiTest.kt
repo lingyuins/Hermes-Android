@@ -164,6 +164,29 @@ class HermesApiTest {
     }
 
     @Test
+    fun requestWithHeadersDoesNotAddBearerAndRejectsUnapprovedHeaders() {
+        Fixture { Fixture.Response(body = """{"content":[{"type":"text","text":"OK"}]}""") }
+            .use { fixture ->
+                val api = HermesApi(fixture.baseUrl, "")
+                try {
+                    val body = JSONObject().put("model", "demo").put("max_tokens", 16)
+                    assertEquals(1, api.requestWithHeaders("POST", "/messages", body,
+                        mapOf("x-api-key" to "api-secret", "anthropic-version" to "2023-06-01"))
+                        .getJSONArray("content").length())
+                    val sent = fixture.requests.single()
+                    assertEquals("api-secret", sent.headers["x-api-key"])
+                    assertEquals("2023-06-01", sent.headers["anthropic-version"])
+                    assertNull(sent.headers["authorization"])
+                    assertThrows(IllegalArgumentException::class.java) {
+                        api.requestWithHeaders("GET", "/", JSONObject(), mapOf("Authorization" to "Bearer token"))
+                    }
+                } finally {
+                    api.close()
+                }
+            }
+    }
+
+    @Test
     fun invalidRequestsAreRejectedBeforeNetwork() {
         Fixture { Fixture.Response() }.use { fixture ->
             val api = HermesApi(fixture.baseUrl, "token")

@@ -17,6 +17,8 @@ import java.nio.channels.FileLock
  */
 class LocalRuntimeEngine(private val context: Context) {
     val layout = LocalRuntimeLayout(context.filesDir)
+    @Volatile private var runtimeWarning = ""
+    @Volatile private var runtimeCheckSummary = ""
 
     private val transaction = RuntimeTransaction(layout)
     fun isInstalled(): Boolean = !transaction.interrupted && layout.installedMarker().isFile && layout.rootfs.isDirectory &&
@@ -33,7 +35,39 @@ class LocalRuntimeEngine(private val context: Context) {
 
     /** 读取受限日志尾部，供 UI 展示；不含 token。 */
     fun logTail(lines: Int = 50): List<String> =
-        tail("check.log", 15) + tail("gateway.log", lines)
+        tail("check.log", 15) + tail("gateway.log", lines) + tail("runtime.log", 10)
+
+    fun checkRuntime(): String {
+        withLock {
+            transaction.recover()
+            check(isInstalled()) { "本机 Hermes 尚未安装或运行时不完整" }
+            TermuxRuntime.probe(layout, layout.rootfs)
+            val modelConfig = LocalModels.read(layout.home)
+            runtimeCheckSummary = "运行时、自检和 ${modelConfig.endpoints.size} 个第三方接口配置检查通过"
+        }
+        runtimeWarning = ""
+        return runtimeCheckSummary
+    }
+
+    fun recheckAfterUpgrade(): String {
+        return try {
+            checkRuntime()
+        } catch (failure: Exception) {
+            recordRuntimeWarning(failure.message ?: failure.javaClass.simpleName)
+            runtimeWarning
+        }
+    }
+
+    fun runtimeWarning(): String = runtimeWarning
+    fun runtimeCheckSummary(): String = runtimeCheckSummary
+
+    private fun recordRuntimeWarning(detail: String) {
+        runtimeWarning = detail
+        val file = File(layout.logs, "runtime.log")
+        val existing = if (file.isFile) file.readText() else ""
+        RuntimeLog.drain((existing + RuntimeLog.redact("运行时升级失败，保留原版本：$detail") + "\n")
+            .takeLast(256 * 1024).byteInputStream(), file)
+    }
 
     private fun tail(name: String, lines: Int) = try {
         RuntimeLog.tail(File(layout.logs, name), lines)
@@ -64,7 +98,11 @@ class LocalRuntimeEngine(private val context: Context) {
     private fun installTermux(token: String, report: (LocalPhase, String) -> Unit) {
         if (needsUpgrade()) {
             report(LocalPhase.Verifying, "正在升级旧运行时并自检")
-            runCatching { upgrade() }.onFailure { report(LocalPhase.Verifying, "旧运行时未通过自检，重新安装") }
+            val result = runCatching { upgrade() }
+            result.onFailure {
+                recordRuntimeWarning(it.message ?: it.javaClass.simpleName)
+                report(LocalPhase.Verifying, "旧运行时升级未通过自检，已保留旧版本")
+            }.onSuccess { runtimeWarning = "" }
         }
         if (isInstalled()) {
             configure(token)

@@ -74,6 +74,15 @@ class AppViewModel(application: Application, savedState: SavedStateHandle) : And
     fun delete(id: String) = update({ if (detail.value?.id == id) detail.value = null }) { list ->
         list.filterNot { it.id == id }
     }
+    fun saveMessageAsMemory(text: String, source: String): Boolean {
+        val note = memoryFromMessage(text, source) ?: return false
+        if (!ready.value) {
+            error.value = "笔记尚未就绪，内容未保存"
+            return false
+        }
+        save(note)
+        return true
+    }
     private fun update(committed: (() -> Unit)?, transform: (List<Note>) -> List<Note>) {
         if (!ready.value) {
             error.value = "笔记尚未就绪，内容未保存"

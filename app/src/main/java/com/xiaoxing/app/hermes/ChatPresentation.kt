@@ -21,6 +21,12 @@ internal fun List<RemoteRow>.matchingSessions(query: String): List<RemoteRow> {
     }
 }
 
+internal fun quotedDraft(current: String, body: String): String {
+    val quote = body.trim()
+    val formatted = if (quote.startsWith("> ")) quote else quote.lineSequence().joinToString("\n") { "> $it" }
+    return if (current.isBlank()) "$formatted\n\n" else "$current\n\n$formatted\n\n"
+}
+
 internal data class ChatTail(val prompt: String?, val reply: String?)
 
 internal fun HermesState.chatTail(): ChatTail {

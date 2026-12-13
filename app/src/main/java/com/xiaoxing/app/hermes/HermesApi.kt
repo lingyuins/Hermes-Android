@@ -53,6 +53,25 @@ class HermesApi(baseUrl: String, token: String = "") : Closeable {
         path: String,
         body: JSONObject? = null,
         idempotencyKey: String? = null,
+    ): JSONObject = requestInternal(method, path, body, idempotencyKey, emptyMap())
+
+    /** Execute a JSON request with the two additional headers used by Anthropic Messages. */
+    fun requestWithHeaders(method: String, path: String, body: JSONObject, headers: Map<String, String>): JSONObject {
+        require(headers.keys.all { it.equals("x-api-key", ignoreCase = true) || it.equals("anthropic-version", ignoreCase = true) }) {
+            "Unsupported request header"
+        }
+        require(headers.values.all { value -> value.isNotBlank() && value.none { it < ' ' || it == '\u007f' } }) {
+            "Invalid request header value"
+        }
+        return requestInternal(method, path, body, null, headers)
+    }
+
+    private fun requestInternal(
+        method: String,
+        path: String,
+        body: JSONObject?,
+        idempotencyKey: String?,
+        headers: Map<String, String>,
     ): JSONObject {
         val httpMethod = normalizeMethod(method)
         validateIdempotencyKey(idempotencyKey)
@@ -63,6 +82,7 @@ class HermesApi(baseUrl: String, token: String = "") : Closeable {
 
         val connection = open(httpMethod, path, ACCEPT_JSON, REQUEST_READ_TIMEOUT_MS)
         try {
+            headers.forEach(connection::setRequestProperty)
             if (idempotencyKey != null) {
                 connection.setRequestProperty("Idempotency-Key", idempotencyKey)
             }

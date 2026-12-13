@@ -112,6 +112,9 @@ fun HermesConnectionPage(vm: HermesViewModel, openModels: () -> Unit) {
             Text("本机 Hermes · Termux 原生版", fontSize = 20.sp)
             Text("阶段：${state.local.phase.label}　${state.local.detail}")
             if(state.local.runtimeVersion.isNotBlank()) Text("运行时版本：${state.local.runtimeVersion}", fontSize = 13.sp)
+            if (state.local.detail.contains("已保留旧版本") || state.local.detail.startsWith("检查失败：")) {
+                Text(state.local.detail, color = COUITheme.colorScheme.error)
+            }
             when(state.local.phase) {
                 LocalPhase.NotInstalled, LocalPhase.Failed -> {
                     TextButton(text = if (state.local.phase == LocalPhase.Failed) "重试安装并启动" else "安装并启动", enabled = !state.local.busy, onClick = vm::localInstall)
@@ -127,6 +130,8 @@ fun HermesConnectionPage(vm: HermesViewModel, openModels: () -> Unit) {
                 Text("日志", fontSize = 16.sp)
                 state.local.log.takeLast(8).forEach { Text(it, fontSize = 12.sp, color = COUITheme.colorScheme.labelSecondary) }
             }
+            TextButton(text = "检查运行时与模型配置", enabled = !state.local.busy && !state.busy && state.local.phase == LocalPhase.Running,
+                onClick = vm::checkLocalRuntime)
             Text("Hermes 原生版 · 仅监听 127.0.0.1:8642。保存模型配置后自动重启网关。", fontSize = 13.sp)
         } }
     }
@@ -261,6 +266,12 @@ private fun ModelSettingsPanel(state: HermesState, vm: HermesViewModel) {
         Text(if (saved.model.isBlank()) "尚未配置默认模型" else "${saved.provider} / ${saved.model}")
         if (!remote) Text("网关 · ${state.local.summary}　${state.local.detail}", fontSize = 13.sp)
         if (state.modelNotice.isNotBlank()) Text(state.modelNotice, color = COUITheme.colorScheme.primary)
+        state.modelError?.let { message ->
+            RemotePanel {
+                Text("模型推理测试未通过", color = COUITheme.colorScheme.error)
+                Text(message)
+            }
+        }
         if (!remote && state.local.phase == LocalPhase.NotInstalled) {
             Text("请从运行环境安装本机 Hermes。")
             return@RemotePanel
@@ -337,6 +348,13 @@ private fun ModelSettingsPanel(state: HermesState, vm: HermesViewModel) {
                 }
             }
             RemoteField(model, { model = it }, "模型 ID，如 deepseek-chat")
+            if (!remote && custom) {
+                if (mode == "anthropic_messages") Text("Anthropic API Key 会通过 x-api-key 请求头发送，不会放入 Bearer Authorization。", fontSize = 12.sp)
+                Text("真实推理测试会发送“Reply with OK.”，并限制为最多 16 个输出 token，服务商可能计费。")
+                TextButton(text = if (state.modelBusy) "正在验证模型…" else "测试真实回复", enabled = enabled && !state.modelBusy && url.isNotBlank() && model.isNotBlank() && secret.isNotBlank(), onClick = {
+                    vm.testModel(ModelEndpoint(name.trim().lowercase(), model.trim(), url.trim(), mode), secret.trim())
+                })
+            }
             Text(if (remote) "保存会修改此远端 Profile 的默认模型。" else "保存会修改 Hermes 的默认模型、清除聊天的模型覆盖，并重新启动网关。", fontSize = 13.sp)
             TextButton(text = if (remote) "保存到远端并设为默认" else "保存为默认并启动", enabled = enabled && name.isNotBlank() && model.isNotBlank() &&
                 (!custom || url.isNotBlank()), onClick = {

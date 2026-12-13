@@ -64,6 +64,13 @@ class ChatPresentationTest {
         assertSame(rows, rows.matchingSessions(" "))
     }
 
+    @Test fun quoteFormattingPreservesMultilineTextAndExistingDraft() {
+        val quoted = "> first\n> second\n\n"
+        assertEquals(quoted, quotedDraft("", "first\nsecond"))
+        assertEquals("draft\n\n$quoted", quotedDraft("draft", "first\nsecond"))
+        assertEquals("> from chat\n\n", quotedDraft("", "  from chat  "))
+    }
+
     @Test fun anUncertainOrApprovalStateWinsOverNormalProgress() {
         val state = HermesState(pending = true, runStatus = "submitting", busy = true)
         assertEquals("正在发送", state.taskLabel())

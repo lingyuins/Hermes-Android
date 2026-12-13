@@ -168,9 +168,9 @@ private fun AppContent(vm: AppViewModel) {
                     route in DashboardSettings.paths -> DashboardSettingsPage(route, hermes) { route = "service" }
                     route == "settings" -> SettingsHome(name, remote, vm, { route = it })
                     route.isNotEmpty() -> SettingsPage(route, vm, remote, notes, { route = it }, { notice = it })
-                    tab == Tab.CHAT && (remote.active != null || ready) -> pages.SaveableStateProvider(tab.name) {
+                    tab == Tab.CHAT && (remote.active != null || ready || notes.isNotEmpty()) -> pages.SaveableStateProvider(tab.name) {
                         val small = compact || ime
-                        ChatPage(remote, hermes, name, notes, small, openNote = { detail = it },
+                        ChatPage(remote, hermes, name, notes, small, reply = ::prompt, saveMemory = vm::saveMessageAsMemory, openNote = { detail = it },
                             environment = { homeRoute("service") })
                         ChatHeader(remote, hermes, small, settings = { route = "settings" },
                             search = { homeRoute("search") }, environment = { homeRoute("service") })
@@ -197,7 +197,7 @@ private fun AppContent(vm: AppViewModel) {
                     HomeDock(tab, { tabName = it.name }, { ideas = true }, Modifier.align(Alignment.BottomCenter))
                 }
             }
-            if (home && tab == Tab.CHAT) {
+            if (home && tab == Tab.CHAT && (remote.active != null || ready || notes.isNotEmpty())) {
                 ChatComposer(remote, hermes, ready && !saving, localChatDraft, { vm.localDraft.value = it },
                     save = vm::saveLocalMessage, importText = ::importText, model = { homeRoute("model") })
                 if (!ime) HomeDock(tab, { tabName = it.name }, { ideas = true })
@@ -313,7 +313,7 @@ private fun Editor(note: Note, saving: Boolean, change: (Note) -> Unit, save: ()
 private fun NoteDetail(note: Note, saving: Boolean, edit: () -> Unit, delete: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        item { Panel { Text(note.title, fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption(note.updated); if (note.dueDate.isNotBlank()) Caption("安排日期 · ${note.dueDate}"); SelectionContainer { Text(note.body.ifEmpty { note.title }, lineHeight = 28.sp) } } }
+        item { Panel { Text(note.title, fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption(note.updated); if (note.dueDate.isNotBlank()) Caption("安排日期 · ${note.dueDate}"); SelectionContainer { Text(if (note.body.isBlank()) note.title else note.body, lineHeight = 28.sp) } } }
         item { TextButton(text = "编辑", enabled = !saving, onClick = edit, modifier = Modifier.fillMaxWidth()) }
         item { TextButton(text = "删除", onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) }
         if(confirm) item { Panel { Text("确定删除这条内容？此操作无法撤销。"); TextButton(text = "确认删除", enabled = !saving, onClick = delete); TextButton(text = "保留内容", enabled = !saving, onClick = { confirm = false }) } }

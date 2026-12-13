@@ -99,6 +99,25 @@ class TermuxRuntimeTest {
         assertTrue(File("src/main/assets/termux-hermes.sh").readText().contains(":\$root/xiaoxing-sdk"))
     }
 
+    @Test fun modelSdkInstallFailureKeepsExistingClientTree() {
+        val root = work.newFolder()
+        val destination = File(root, "data/data/com.termux/files/usr/lib/hermes-agent/xiaoxing-sdk")
+        check(destination.mkdirs())
+        File(destination, "existing-client.txt").writeText("keep")
+        var wheelIndex = 0
+
+        assertThrows(IllegalStateException::class.java) {
+            TermuxRuntime.installModelSdk(root) { name ->
+                wheelIndex++
+                if (wheelIndex == 1) File("src/main/assets", name).inputStream()
+                else "broken".byteInputStream()
+            }
+        }
+
+        assertEquals("keep", File(destination, "existing-client.txt").readText())
+        assertFalse(File(destination.parentFile, "xiaoxing-sdk.staging").exists())
+    }
+
     @Test fun realPackageExtractionAndActivation() {
         val assets = System.getenv("TERMUX_TEST_ASSETS")
         assumeNotNull(assets)
@@ -126,12 +145,16 @@ class TermuxRuntimeTest {
         val good = launcher.readText()
         val gateway = File(prefix, "bin/xiaoxing-gateway.py").readText()
         launcher.writeText(good.replace("\n", "\r\n"))
+        val previousLauncher = launcher.readBytes()
+        val previousGateway = File(prefix, "bin/xiaoxing-gateway.py").readBytes()
         layout.installedMarker().writeText(TermuxRuntime.LEGACY_VERSION)
         assertFalse(TermuxRuntime.ready(layout.rootfs))
         assertThrows(IllegalStateException::class.java) {
             TermuxRuntime.upgrade(layout, good, gateway) { error("probe failed") }
         }
         assertEquals(TermuxRuntime.LEGACY_VERSION, layout.installedMarker().readText())
+        assertArrayEquals(previousLauncher, launcher.readBytes())
+        assertArrayEquals(previousGateway, File(prefix, "bin/xiaoxing-gateway.py").readBytes())
         TermuxRuntime.upgrade(layout, good, gateway) { assertTrue(TermuxRuntime.ready(layout.rootfs)) }
         assertEquals(TermuxRuntime.VERSION, layout.installedMarker().readText())
         assertEquals(good, launcher.readText())

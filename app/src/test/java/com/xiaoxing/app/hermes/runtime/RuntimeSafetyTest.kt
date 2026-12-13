@@ -90,4 +90,11 @@ class RuntimeSafetyTest {
         assertEquals(1024L, File(log.path + ".1").length())
         assertEquals(listOf("API_SERVER_KEY=***"), RuntimeLog.tail(log, 4))
     }
+
+    @Test fun runtimeUpgradeWarningIsRedactedAndBounded() {
+        val detail = RuntimeLog.redact("failed API_SERVER_KEY=secret123\nBearer private-token")
+        assertFalse(detail.contains("secret123"))
+        assertFalse(detail.contains("private-token"))
+        assertEquals("failed API_SERVER_KEY=***\nBearer ***", detail)
+    }
 }

@@ -11,6 +11,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -25,6 +28,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import com.xiaoxing.app.*
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -39,6 +44,7 @@ import org.json.JSONObject
 
 @Composable
 internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, notes: List<Note>, compact: Boolean,
+                      reply: (String) -> Unit, saveMemory: (String, String) -> Boolean,
                       openNote: (Note) -> Unit, environment: () -> Unit) {
     val local = state.active == null
     val records = remember(notes, local) {
@@ -84,13 +90,15 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
                     if (hasTask) item("task") {
                         CompositionLocalProvider(LocalContentColor provides c.labelPrimary) { TaskPanel(state, vm) }
                     }
-                    tail.reply?.let { item("reply") { Message("assistant", it) } }
-                    tail.prompt?.let { item("prompt") { Message("user", it) } }
+                    tail.reply?.let { body -> item("reply") { Message("assistant", body, reply = reply, saveMemory = saveMemory) } }
+                    tail.prompt?.let { body -> item("prompt") { Message("user", body, reply = reply, saveMemory = saveMemory) } }
                     items(state.messages.asReversed(), key = { "message:${it.id}" }) { row ->
-                        Message(row.title, row.body)
+                        val source = if (row.title == "user") "我说" else "小星回复"
+                        Message(row.title, row.body, source = source, reply = reply, saveMemory = saveMemory)
                     }
                     items(records, key = { "local:${it.id}" }) { note ->
-                        Message("user", note.title, note.updated) { openNote(note) }
+                        Message("user", note.title, note.updated, open = { openNote(note) }, source = "本机记录",
+                            reply = reply, saveMemory = saveMemory)
                     }
                     if (state.hasOlderMessages) item("older") {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -148,9 +156,13 @@ private fun ColumnScope.Welcome(name: String, local: Boolean, connected: Boolean
 }
 
 @Composable
-private fun Message(role: String, body: String, time: String? = null, open: (() -> Unit)? = null) {
+private fun Message(role: String, body: String, time: String? = null, open: (() -> Unit)? = null,
+                    source: String = "", reply: (String) -> Unit, saveMemory: (String, String) -> Boolean) {
     val mine = role == "user"
     val bubble = if (!mine) paper() else if (COUITheme.colorScheme.isDark) Color(0xff225580) else Color(0xffd6efff)
+    var menu by remember(body, role) { mutableStateOf(false) }
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxWidth()) {
         if (time != null && open != null) {
             Text(time, Modifier.align(Alignment.CenterHorizontally).clip(CircleShape)
@@ -161,46 +173,71 @@ private fun Message(role: String, body: String, time: String? = null, open: (() 
             Text(when (role) { "tool" -> "工具"; "system" -> "系统"; else -> role },
                 Modifier.padding(bottom = 5.dp), color = muted(), fontSize = 13.sp)
         }
-        Box(Modifier.align(if (mine) Alignment.End else Alignment.Start)
-            .padding(start = if (mine) 32.dp else 0.dp, end = if (mine) 0.dp else 32.dp)
-            .drawBehind {
-                val edge = if (mine) size.width else 0f
-                val unit = if (mine) -1.dp.toPx() else 1.dp.toPx()
-                val h = size.height
-                drawPath(Path().apply {
-                    moveTo(edge + 6 * unit, h - 10.dp.toPx())
-                    quadraticTo(edge + 12 * unit, h - 3.dp.toPx(), edge + 7 * unit, h + 4.dp.toPx())
-                    lineTo(edge + 23 * unit, h - 2.dp.toPx())
-                    close()
-                }, bubble)
-            }.background(bubble, RoundedCornerShape(20.dp))
-            .then(if (open == null) Modifier else Modifier.clip(RoundedCornerShape(20.dp))
-                .clickable(onClickLabel = "查看记录", onClick = open))
-            .padding(horizontal = 13.dp, vertical = 10.dp)) {
-            SelectionContainer {
-                Text(body.ifBlank { "（没有可显示的文本）" }, color = ink(), fontSize = 16.sp, lineHeight = 26.sp)
+        Box(Modifier.align(if (mine) Alignment.End else Alignment.Start)) {
+            Box(Modifier
+                .padding(start = if (mine) 32.dp else 0.dp, end = if (mine) 0.dp else 32.dp)
+                .then(if (open == null) Modifier else Modifier.clip(RoundedCornerShape(20.dp))
+                    .clickable(onClickLabel = "查看记录", onClick = open))
+                .drawBehind {
+                    val edge = if (mine) size.width else 0f
+                    val unit = if (mine) -1.dp.toPx() else 1.dp.toPx()
+                    val h = size.height
+                    drawPath(Path().apply {
+                        moveTo(edge + 6 * unit, h - 10.dp.toPx())
+                        quadraticTo(edge + 12 * unit, h - 3.dp.toPx(), edge + 7 * unit, h + 4.dp.toPx())
+                        lineTo(edge + 23 * unit, h - 2.dp.toPx())
+                        close()
+                    }, bubble)
+                }.background(bubble, RoundedCornerShape(20.dp))
+                .padding(horizontal = 13.dp, vertical = 10.dp)) {
+                SelectionContainer {
+                    Text(body.ifBlank { "（没有可显示的文本）" }, color = ink(), fontSize = 16.sp, lineHeight = 26.sp)
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement =
+                if (mine) Arrangement.End else Arrangement.Start) {
+                Box {
+                    IconButton(onClick = { menu = true }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Outlined.MoreVert, contentDescription = null,
+                            tint = COUITheme.colorScheme.labelSecondary,
+                            modifier = Modifier.size(18.dp).semantics { contentDescription = "消息操作" })
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("复制") }, onClick = {
+                            menu = false
+                            scope.launch { runCatching { copyReply(body, clipboard) } }
+                        })
+                        DropdownMenuItem(text = { Text("引用到草稿") }, onClick = {
+                            menu = false
+                            reply(quotedDraft("", body))
+                        })
+                        DropdownMenuItem(text = { Text("保存为记忆") }, onClick = {
+                            if (saveMemory(body, source.ifBlank { if (mine) "我说" else "小星回复" })) menu = false
+                        })
+                    }
+                }
             }
         }
-        if (!mine && body.isNotBlank()) CopyReply(body)
+        if (!mine && body.isNotBlank()) CopyReply(body, clipboard)
     }
 }
 
 @Composable
-private fun CopyReply(body: String) {
-    val clipboard = LocalClipboard.current
+private fun CopyReply(body: String, clipboard: androidx.compose.ui.platform.Clipboard) {
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1600); copied = false } }
     val color = COUITheme.colorScheme.labelSecondary
     Row(Modifier.clip(RoundedCornerShape(12.dp)).clickable {
-        scope.launch {
-            clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(android.content.ClipData.newPlainText("小星", body)))
-            copied = true
-        }
+        scope.launch { copyReply(body, clipboard); copied = true }
     }.padding(horizontal = 8.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy, null, Modifier.size(15.dp), tint = color)
         Text(if (copied) "已复制" else "复制", Modifier.padding(start = 5.dp), fontSize = 12.sp, color = color)
     }
+}
+
+internal suspend fun copyReply(body: String, clipboard: androidx.compose.ui.platform.Clipboard) {
+    clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(android.content.ClipData.newPlainText("小星", body)))
 }
 
 @Composable

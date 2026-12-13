@@ -9,6 +9,7 @@ import com.xiaoxing.app.hermes.runtime.HermesRuntimeService
 import com.xiaoxing.app.hermes.runtime.LocalPhase
 import com.xiaoxing.app.hermes.runtime.LocalModels
 import com.xiaoxing.app.hermes.runtime.ModelEndpoint
+import com.xiaoxing.app.hermes.runtime.ModelTestResult
 import com.xiaoxing.app.hermes.runtime.LocalRuntimeEngine
 import com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus
 import kotlinx.coroutines.*
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.UUID
 
 /** 本机托管实例固定使用的回环地址：强制 http、127.0.0.1、8642、无路径。 */
@@ -41,6 +43,8 @@ data class HermesState(
     val prompts: List<RunPrompt> = emptyList(), val unknownRun: UnknownRun? = null,
     val localModels: LocalModels = LocalModels(),
     val modelNotice: String = "",
+    val modelError: String? = null,
+    val modelBusy: Boolean = false,
     val settingsKind: String = "", val settingsRows: List<SettingRow> = emptyList(),
     val local: LocalRuntimeStatus = LocalRuntimeStatus()) {
     val schedulerUnavailable: Boolean
@@ -180,6 +184,35 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun setDraft(text: String) { change { it.copy(draft = text) }; checkpointSoon() }
+    fun testModel(row: ModelEndpoint, key: String) = action {
+        require(mutable.value.taskSettled) { "请先结束当前任务" }
+        require(row.url.isNotBlank()) { "模型推理测试需要自定义服务地址" }
+        change { it.copy(modelBusy = true, modelError = null, modelNotice = "") }
+        try {
+            val result = withContext(Dispatchers.IO) { LocalModels.testInference(row, key) }
+            change { it.copy(modelNotice = "推理测试成功 · ${result.model} · ${result.elapsedMs} ms · ${result.reply}") }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            val reason = when (failure) {
+                is HermesApiException -> "模型测试失败（HTTP ${failure.statusCode}）。请检查密钥、模型 ID 和服务商权限。"
+                is IOException -> "连接模型服务失败，请检查网络、地址和证书。"
+                else -> failure.message ?: "模型推理测试失败"
+            }
+            change { it.copy(modelError = reason) }
+        } finally {
+            change { it.copy(modelBusy = false) }
+        }
+    }
+    fun checkLocalRuntime() = action {
+        require(mutable.value.active?.local == true) { "请先选择本机 Hermes" }
+        val report = withContext(Dispatchers.IO) { engine.recheckAfterUpgrade() }
+        if (report.startsWith("运行时、自检")) {
+            localStatus { it.copy(detail = report) }
+        } else {
+            localStatus { it.copy(detail = "检查失败：$report") }
+        }
+    }
     fun clearError() = change { it.copy(error = null) }
     private fun newConnection(): RemoteConnection {
         val env = mutable.value.active ?: error("请先选择运行环境")
@@ -196,7 +229,12 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         operation = viewModelScope.launch {
             try { block(client()) }
             catch (cancel: CancellationException) { throw cancel }
-            catch (e: Exception) { if (epoch == generation) change { it.copy(error = e.message ?: "请求失败") } }
+            catch (e: Exception) {
+                if (epoch == generation) {
+                    val message = e.message ?: "请求失败"
+                    change { it.copy(error = message, modelError = if (it.modelBusy && it.modelError == null) message else it.modelError) }
+                }
+            }
             finally { if (epoch == generation) change { it.copy(busy = false) } }
         }
     }
@@ -775,8 +813,12 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                 LocalPhase.Starting -> current.copy(runtimeVersion = runCatching { engine.installedVersion() }.getOrDefault(""))
                     .advance(LocalPhase.Starting, status.detail.ifBlank { "启动网关" })
                 LocalPhase.Running -> current.copy(apiOnly = engine.apiOnly(), runtimeVersion = engine.installedVersion()).let { running ->
-                    running.advance(LocalPhase.Running, if (running.apiOnly) "API 兼容模式，仅提供本机 API，不运行定时调度和消息平台"
-                    else status.detail.ifBlank { "就绪" })
+                    val details = listOfNotNull(
+                        status.detail.takeIf { it.isNotBlank() && it != "就绪" },
+                        engine.runtimeWarning().takeIf { it.isNotBlank() },
+                        if (running.apiOnly) "API 兼容模式，仅提供本机 API，不运行定时调度和消息平台" else null,
+                    )
+                    running.advance(LocalPhase.Running, details.joinToString(" · ").ifBlank { "就绪" })
                 }
                 LocalPhase.Stopping -> current.advance(LocalPhase.Stopping, status.detail.ifBlank { "正在停止" })
                 LocalPhase.WaitingModel ->
@@ -801,7 +843,13 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         val env = mutable.value.active
         if (env == null || !env.local) { change { it.copy(error = "请先选择本机环境") }; return }
         val token = localToken(env) ?: return
-        localStatus { it.advance(LocalPhase.Verifying, "准备本机安装服务") }
+        val phase = if (runCatching { engine.needsUpgrade() }.getOrDefault(false)) LocalPhase.Verifying
+            else if (runCatching { engine.isInstalled() }.getOrDefault(false)) LocalPhase.Starting
+            else LocalPhase.Verifying
+        localStatus { it.advance(phase, when (phase) {
+            LocalPhase.Starting -> "检查已安装的 Hermes 运行时"
+            else -> "准备本机安装服务"
+        }) }
         try {
             HermesRuntimeService.install(getApplication(), token)
         } catch (failure: Exception) {

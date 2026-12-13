@@ -46,21 +46,40 @@ object TermuxRuntime {
                 "b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b"),
         )
         val destination = File(dir, "$ROOT/xiaoxing-sdk")
-        if (destination.exists()) check(destination.deleteRecursively())
-        check(destination.mkdirs())
-        for (wheel in wheels) {
-            val bytes = open("model-sdk/${wheel.file}").use { it.readBytes() }
-            verify(wheel, bytes.inputStream())
-            java.util.zip.ZipInputStream(bytes.inputStream()).use { archive ->
-                while (true) {
-                    val entry = archive.nextEntry ?: break
-                    if (entry.isDirectory) continue
-                    val file = File(destination, entry.name)
-                    check(file.canonicalFile.toPath().startsWith(destination.canonicalFile.toPath()))
-                    file.parentFile!!.mkdirs()
-                    file.outputStream().use { archive.copyTo(it) }
+        val staging = File(dir, "$ROOT/xiaoxing-sdk.staging")
+        val backup = File(dir, "$ROOT/xiaoxing-sdk.previous")
+        try {
+            if (staging.exists()) check(staging.deleteRecursively())
+            if (backup.exists()) {
+                if (destination.exists()) check(backup.deleteRecursively())
+                else check(backup.renameTo(destination)) { "无法恢复现有模型客户端" }
+            }
+            check(staging.mkdirs())
+            for (wheel in wheels) {
+                val bytes = open("model-sdk/${wheel.file}").use { it.readBytes() }
+                verify(wheel, bytes.inputStream())
+                java.util.zip.ZipInputStream(bytes.inputStream()).use { archive ->
+                    while (true) {
+                        val entry = archive.nextEntry ?: break
+                        if (entry.isDirectory) continue
+                        val file = File(staging, entry.name)
+                        check(file.canonicalFile.toPath().startsWith(staging.canonicalFile.toPath()))
+                        file.parentFile!!.mkdirs()
+                        file.outputStream().use { archive.copyTo(it) }
+                    }
                 }
             }
+            check(!destination.exists() || destination.renameTo(backup)) { "无法备份现有模型客户端" }
+            check(staging.renameTo(destination)) { "无法激活模型客户端" }
+            if (backup.exists()) check(backup.deleteRecursively())
+        } catch (failure: Throwable) {
+            if (!destination.exists() && backup.exists()) {
+                runCatching { check(backup.renameTo(destination)) { "无法恢复现有模型客户端" } }
+                    .onFailure(failure::addSuppressed)
+            }
+            throw failure
+        } finally {
+            staging.deleteRecursively()
         }
     }
 
@@ -89,20 +108,37 @@ object TermuxRuntime {
         check(layout.installedMarker().readText().trim() == LEGACY_VERSION && validPython(dir)) {
             "旧运行时 Python 校验失败，请重新安装"
         }
-        fun replace(dest: File, content: String, executable: Boolean = false) {
+        fun replace(dest: File, content: ByteArray, executable: Boolean = false) {
             val tmp = File.createTempFile("upgrade-", ".tmp", dest.parentFile)
             try {
-                tmp.writeText(content.replace("\r\n", "\n"))
+                tmp.writeBytes(content)
                 if (executable) check(tmp.setExecutable(true, true))
                 Files.move(tmp.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             } finally { tmp.delete() }
         }
-        replace(File(dir, "$USR/bin/hermes"), script, true)
-        replace(File(dir, "$USR/bin/xiaoxing-gateway.py"), gateway)
-        check(ready(dir)) { "旧运行时不完整，请重新安装" }
-        probe()
-        replace(layout.installedMarker(), VERSION)
+        val launcher = File(dir, "$USR/bin/hermes")
+        val gatewayScript = File(dir, "$USR/bin/xiaoxing-gateway.py")
+        val marker = layout.installedMarker()
+        val previousLauncher = launcher.readBytes()
+        val previousGateway = gatewayScript.readBytes()
+        val previousMarker = marker.readBytes()
+        val launcherWasExecutable = launcher.canExecute()
+        try {
+            replace(launcher, script.replace("\r\n", "\n").toByteArray(), true)
+            replace(gatewayScript, gateway.replace("\r\n", "\n").toByteArray())
+            check(ready(dir)) { "旧运行时不完整，请重新安装" }
+            probe()
+            replace(marker, VERSION.toByteArray())
+        } catch (failure: Throwable) {
+            runCatching { replace(launcher, previousLauncher, launcherWasExecutable) }
+                .onFailure(failure::addSuppressed)
+            runCatching { replace(gatewayScript, previousGateway) }
+                .onFailure(failure::addSuppressed)
+            runCatching { replace(marker, previousMarker) }
+                .onFailure(failure::addSuppressed)
+            throw failure
+        }
     }
 
     fun prepare(dir: File, script: String, gateway: String) {

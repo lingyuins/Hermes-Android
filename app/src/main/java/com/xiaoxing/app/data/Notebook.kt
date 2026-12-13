@@ -16,6 +16,14 @@ data class Note(val id: String = UUID.randomUUID().toString(), val kind: NoteKin
     val title: String, val body: String = "", val updated: String = now(), val done: Boolean = false,
     val dueDate: String = "")
 
+internal fun memoryFromMessage(text: String, source: String): Note? {
+    val content = text.trim()
+    if (content.isBlank()) return null
+    val title = content.lineSequence().firstOrNull { it.isNotBlank() }?.take(48).orEmpty()
+        .ifBlank { "来自聊天的记忆" }
+    return Note(kind = NoteKind.MEMORY, title = title, body = "来源 · $source\n\n$content")
+}
+
 fun tasksOn(notes: List<Note>, day: java.time.LocalDate, includeAll: Boolean = false): List<Note> =
     notes.filter { it.kind == NoteKind.TASK && (includeAll || it.dueDate == day.toString()) }
 fun now(): String = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))

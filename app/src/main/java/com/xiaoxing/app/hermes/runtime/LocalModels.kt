@@ -4,6 +4,7 @@ import com.xiaoxing.app.hermes.HermesApi
 import com.xiaoxing.app.hermes.runtime.HermesInstaller.Dotenv
 import com.xiaoxing.app.hermes.runtime.HermesInstaller.Yaml
 import java.io.File
+import org.json.JSONObject
 
 /** A model definition never carries a credential, even in a transient UI snapshot. */
 data class ModelEndpoint(
@@ -40,6 +41,62 @@ data class LocalModels(
                 ?: error("服务未返回模型列表，请手动输入模型 ID")
             return (0 until data.length()).mapNotNull { data.optJSONObject(it)?.optString("id") }
                 .filter { modelPattern.matches(it) }.distinct().sorted()
+        }
+
+        /** Send a short, explicit test prompt to verify model inference without following redirects. */
+        fun testInference(endpoint: ModelEndpoint, key: String): ModelTestResult {
+            require(modelPattern.matches(endpoint.model)) { "请输入有效的模型 ID" }
+            require(endpoint.mode in modes) { "不支持的接口类型" }
+            require(key.isNotBlank()) { "请填写本次测试使用的 API Key" }
+            HermesInstaller.validateSecret("API Key", key)
+            val base = base(endpoint.url)
+            val api = HermesApi(base, if (endpoint.mode == "anthropic_messages") "" else key)
+            val started = System.nanoTime()
+            val reply = try {
+                val response = when (endpoint.mode) {
+                    "anthropic_messages" -> api.requestWithHeaders("POST", "/messages", JSONObject()
+                        .put("model", endpoint.model)
+                        .put("max_tokens", 16)
+                        .put("messages", org.json.JSONArray().put(JSONObject()
+                            .put("role", "user")
+                            .put("content", "Reply with OK."))),
+                        mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"))
+                    "codex_responses" -> api.request("POST", "/responses", JSONObject()
+                        .put("model", endpoint.model)
+                        .put("input", "Reply with OK.")
+                        .put("max_output_tokens", 16)
+                        .put("stream", false))
+                    else -> api.request("POST", "/chat/completions", JSONObject()
+                        .put("model", endpoint.model)
+                        .put("messages", org.json.JSONArray().put(JSONObject()
+                            .put("role", "user")
+                            .put("content", "Reply with OK.")))
+                        .put("max_tokens", 16)
+                        .put("stream", false))
+                }
+                when (endpoint.mode) {
+                    "anthropic_messages" -> {
+                        val blocks = response.optJSONArray("content") ?: error("No response content")
+                        (0 until blocks.length()).joinToString("\n") { index ->
+                            blocks.optJSONObject(index)?.optString("text").orEmpty()
+                        }.trim()
+                    }
+                    "codex_responses" -> response.optString("output_text").ifBlank {
+                        val output = response.optJSONArray("output") ?: org.json.JSONArray()
+                        (0 until output.length()).flatMap { index ->
+                            val content = output.optJSONObject(index)?.optJSONArray("content") ?: org.json.JSONArray()
+                            (0 until content.length()).mapNotNull { content.optJSONObject(it)?.optString("text") }
+                        }.joinToString("\n").trim()
+                    }
+                    else -> response.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+                        ?.optString("content").orEmpty().trim()
+                }
+            } finally {
+                api.close()
+            }
+            val elapsedMs = ((System.nanoTime() - started) / 1_000_000).coerceAtLeast(1)
+            check(reply.isNotBlank()) { "服务已响应，但没有返回文本内容" }
+            return ModelTestResult(endpoint.model, reply.take(240), elapsedMs)
         }
 
         fun read(home: File): LocalModels {
@@ -98,3 +155,5 @@ data class LocalModels(
         }
     }
 }
+
+data class ModelTestResult(val model: String, val reply: String, val elapsedMs: Long)

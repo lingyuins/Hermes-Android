@@ -2,27 +2,50 @@ package com.xiaoxing.app
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import java.util.UUID
 import org.junit.Rule
 import org.junit.Test
 
 class NotebookFlowTest {
     @get:Rule val app = createAndroidComposeRule<MainActivity>()
 
-    @Test fun createMemorySearchAndDelete() {
+    @Test fun createMemoryDetailsAndDelete() {
         app.onNode(hasText("记忆") and hasClickAction()).performClick()
-        app.onNodeWithText("添加第一条记忆").performScrollTo().performClick()
-        app.onAllNodes(hasSetTextAction())[0].performTextInput("回归验证记忆")
+        app.onNodeWithContentDescription("添加记忆", useUnmergedTree = true).performClick()
+        val title = "回归验证-${UUID.randomUUID().toString().take(8)}"
+        app.onAllNodes(hasSetTextAction())[0].performTextInput(title)
         app.onAllNodes(hasSetTextAction())[1].performTextInput("喜欢安静的早晨")
         app.activityRule.scenario.recreate()
-        app.onNodeWithText("回归验证记忆").assertIsDisplayed()
+        app.onNodeWithText(title).assertIsDisplayed()
         app.onNodeWithText("喜欢安静的早晨").assertIsDisplayed()
         app.onNodeWithText("保存", useUnmergedTree = true).performScrollTo().performClick()
-        app.waitUntil(5000) { app.onAllNodesWithText("回归验证记忆").fetchSemanticsNodes().isNotEmpty() }
-        app.onNodeWithText("回归验证记忆").performScrollTo().assertIsDisplayed()
-        app.onNodeWithText("展开全文", useUnmergedTree = true).performScrollTo().performClick()
+        app.waitUntil(5_000) { app.onAllNodesWithText(title).fetchSemanticsNodes().isNotEmpty() }
+        app.onNode(hasText(title) and hasClickAction()).performClick()
         app.onNodeWithText("喜欢安静的早晨").assertIsDisplayed()
         app.onNodeWithText("删除", useUnmergedTree = true).performClick()
         app.onNodeWithText("确认删除", useUnmergedTree = true).performScrollTo().performClick()
-        app.waitUntil(5000) { app.onAllNodesWithText("回归验证记忆").fetchSemanticsNodes().isEmpty() }
+        app.waitUntil(5_000) { app.onAllNodesWithText(title).fetchSemanticsNodes().isEmpty() }
+    }
+
+    @Test fun localChatMessageCanBeSavedAsMemory() {
+        val runId = UUID.randomUUID().toString().take(8)
+        val message = "长期偏好：安静环境 $runId"
+        app.onNode(hasText("聊天") and isSelected()).assertIsDisplayed()
+        val keyboardButton = app.onAllNodesWithContentDescription("键盘输入").fetchSemanticsNodes()
+        if (keyboardButton.isNotEmpty()) app.onNodeWithContentDescription("键盘输入").performClick()
+        app.waitUntil(5_000) { app.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }
+        app.onNode(hasSetTextAction()).performTextInput(message)
+        app.onNodeWithContentDescription("保存到本机", useUnmergedTree = true).performClick()
+        app.waitUntil(5_000) { app.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+        app.onNodeWithContentDescription("消息操作").performClick()
+        app.onNodeWithText("保存为记忆").performClick()
+        app.onNode(hasText("记忆") and hasClickAction()).performClick()
+        app.waitUntil(5_000) { app.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+        app.onNode(hasText(message) and hasClickAction()).performClick()
+        app.onNodeWithText("来源 · 本机记录", substring = true).assertIsDisplayed()
+        app.onNodeWithText(message, useUnmergedTree = true).assertIsDisplayed()
+        app.onNodeWithText("删除", useUnmergedTree = true).performClick()
+        app.onNodeWithText("确认删除", useUnmergedTree = true).performScrollTo().performClick()
+        app.waitUntil(5_000) { app.onAllNodesWithText(message).fetchSemanticsNodes().isEmpty() }
     }
 }

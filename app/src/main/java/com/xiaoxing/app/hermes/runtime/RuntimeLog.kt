@@ -40,7 +40,9 @@ internal object RuntimeLog {
             reader.seek(length - size)
             reader.readFully(bytes)
             String(bytes, Charsets.UTF_8).lines().drop(if (length > size) 1 else 0)
-                .filter { it.isNotBlank() }.takeLast(lines).map { LocalRuntimeStatus.redact(it).take(1200) }
+                .filter { it.isNotBlank() }.takeLast(lines).map { redact(it).take(1200) }
         }
     }
+
+    fun redact(text: String): String = text.lineSequence().joinToString("\n", transform = LocalRuntimeStatus::redact)
 }
