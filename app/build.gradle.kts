@@ -5,6 +5,7 @@ plugins {
 }
 val embeddedTermux = providers.gradleProperty("embeddedTermux").orNull == "true"
 val isolatedTest = embeddedTermux && providers.gradleProperty("isolatedTest").orNull == "true"
+val previewUi = embeddedTermux && providers.gradleProperty("previewUi").orNull == "true"
 val termuxAssets = providers.gradleProperty("termuxAssets").orNull
 android {
     if (embeddedTermux && termuxAssets != null) {
@@ -21,10 +22,10 @@ android {
         minSdk = 26
         // targetSdk 28：允许 PRoot 从应用私有目录 exec guest 文件；仅适合直接 APK 分发，不上 Google Play。
         targetSdk = 28
-        versionCode = if (embeddedTermux) 5 else 3
-        versionName = if (embeddedTermux) "0.1.0-termux.3" else "0.1.2"
-        if (embeddedTermux) applicationIdSuffix = if (isolatedTest) ".nativecheck" else ".nativebeta"
-        manifestPlaceholders["appLabel"] = if (isolatedTest) "小星·修复测试版" else if (embeddedTermux) "小星·原生版" else "小星"
+        versionCode = if (embeddedTermux) 6 else 4
+        versionName = if (embeddedTermux) "0.1.0-termux.4" else "0.1.3"
+        if (embeddedTermux) applicationIdSuffix = if (previewUi) ".previewui" else if (isolatedTest) ".nativecheck" else ".nativebeta"
+        manifestPlaceholders["appLabel"] = if (previewUi) "小星·界面预览" else if (isolatedTest) "小星·修复测试版" else if (embeddedTermux) "小星·原生版" else "小星"
         buildConfigField("boolean", "EMBEDDED_TERMUX", embeddedTermux.toString())
         buildConfigField("boolean", "OFFLINE_TERMUX", (embeddedTermux && termuxAssets != null).toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

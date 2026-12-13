@@ -1,5 +1,18 @@
 package com.xiaoxing.app.hermes
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import com.xiaoxing.app.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -43,52 +56,47 @@ internal fun ChatIcon(icon: ImageVector, label: String, enabled: Boolean = true,
 }
 
 @Composable
-internal fun ChatHeader(state: HermesState, vm: HermesViewModel, settings: () -> Unit,
-                        search: () -> Unit, environment: () -> Unit) {
+internal fun ChatHeader(state: HermesState, vm: HermesViewModel, compact: Boolean,
+                        settings: () -> Unit, search: () -> Unit, environment: () -> Unit) {
     val c = COUITheme.colorScheme
     val env = state.active
     var sessions by remember(env?.id, env?.profile) { mutableStateOf(false) }
-    val title = remember(state.sessions, state.sessionId) {
-        state.sessions.firstOrNull { it.id == state.sessionId && it.title != it.id }?.title
+    val sky = if (c.isDark) Color(0xff162d45) else Color(0xffadcdec)
+    val status = when {
+        env == null -> "仅本机记录"
+        state.connected -> "已连接 · ${state.selectedModel.ifBlank { env.name }}"
+        else -> "未连接 · ${env.name}"
     }
-    Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        ChatIcon(Icons.Outlined.Settings, "设置", onClick = settings)
-        Column(Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
+    Box(Modifier.fillMaxWidth().height(if (compact) 54.dp else 96.dp)
+        .background(Brush.verticalGradient(listOf(sky.copy(.9f), sky.copy(.58f), sky.copy(0f))))
+        .padding(horizontal = 16.dp, vertical = 2.dp)) {
+        Box(Modifier.padding(top = if (compact) 0.dp else 8.dp)) {
+            RoundAction(Icons.Outlined.Settings, "设置", settings)
+        }
+        Column(Modifier.align(Alignment.TopCenter).clip(RoundedCornerShape(24.dp))
             .clickable(role = Role.Button, onClickLabel = "运行环境", onClick = environment)
-            .padding(horizontal = 6.dp, vertical = 4.dp)) {
-            Text(title?.takeIf { it.isNotBlank() } ?: "小星", color = c.labelPrimary,
-                fontSize = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(7.dp).background(when {
-                    env == null -> c.labelSecondary
-                    state.connected -> c.success
-                    else -> c.error
-                }, CircleShape))
-                Spacer(Modifier.width(6.dp))
-                val status = when {
-                    env == null -> "仅本机记录"
-                    state.connected -> "已连接 · ${state.selectedModel.ifBlank { env.name }}"
-                    env.local -> "未连接 · ${state.local.phase.label}"
-                    else -> "未连接 · ${env.name}"
-                }
-                Text(status, color = c.labelSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            .semantics { contentDescription = "小星，$status，运行环境" },
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(if (compact) 46.dp else 54.dp).shadow(3.dp, CircleShape)
+                .background(Color.White, CircleShape)) {
+                CatAvatar(Modifier.fillMaxSize())
+                if (env != null) Box(Modifier.align(Alignment.BottomEnd).padding(5.dp)
+                    .size(10.dp).background(if (state.connected) c.success else c.error, CircleShape))
             }
+            if (!compact) Text("小星", Modifier.background(paper(), CircleShape).padding(22.dp, 4.dp),
+                color = ink(), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, lineHeight = 17.sp)
         }
-        if (env == null) {
-            ChatIcon(Icons.Outlined.Search, "搜索本地记录", onClick = search)
-            ChatIcon(Icons.Outlined.Link, "连接 Hermes", onClick = environment)
-        } else {
-            ChatIcon(Icons.Outlined.History, "历史会话") { sessions = true }
-            ChatIcon(Icons.Outlined.Edit, "新建会话", state.canSwitchChat, onClick = vm::newSession)
+        Box(Modifier.align(Alignment.TopEnd).padding(top = if (compact) 0.dp else 8.dp)) {
+            if (env == null) RoundAction(Icons.Outlined.Search, "搜索本地记录", search)
+            else RoundAction(Icons.Outlined.Search, "历史会话") { sessions = true }
         }
     }
-    if (sessions) SessionSheet(state, vm) { sessions = false }
+    if (sessions) SessionSheet(state, vm, search) { sessions = false }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SessionSheet(state: HermesState, vm: HermesViewModel, dismiss: () -> Unit) {
+private fun SessionSheet(state: HermesState, vm: HermesViewModel, search: () -> Unit, dismiss: () -> Unit) {
     val c = COUITheme.colorScheme
     var query by remember { mutableStateOf("") }
     val rows = remember(state.sessions, query) { state.sessions.matchingSessions(query) }
@@ -107,6 +115,14 @@ private fun SessionSheet(state: HermesState, vm: HermesViewModel, dismiss: () ->
                 ChatIcon(Icons.Outlined.Close, "关闭", onClick = dismiss)
             }
             Text(state.active?.name.orEmpty() + " · " + state.status, fontSize = 13.sp, color = c.labelSecondary)
+            Text("模型 · " + state.selectedModel.ifBlank { "服务默认" }, color = c.labelSecondary, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionLabel("新建会话", Modifier.weight(1f), primary = true, enabled = state.canSwitchChat) {
+                    dismiss()
+                    vm.newSession()
+                }
+                ActionLabel("搜索本地记录", Modifier.weight(1f)) { dismiss(); search() }
+            }
             if (state.sessionId.isNotEmpty()) {
                 androidx.compose.foundation.text.selection.SelectionContainer {
                     Text("当前会话 · ${state.sessionId}", fontSize = 12.sp, color = c.labelSecondary,
@@ -180,6 +196,27 @@ internal fun ChatComposer(state: HermesState, vm: HermesViewModel, ready: Boolea
     val text = if (local) localText else state.draft
     val stop = !local && state.canStopChat
     val enabled = stop || (text.isNotBlank() && if (local) ready else vm.canSubmit())
+    val context = LocalContext.current
+    val speechIntent = remember {
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "和小星说点什么")
+    }
+    val speechAvailable = remember(context) { speechIntent.resolveActivity(context.packageManager) != null }
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var voice by rememberSaveable { mutableStateOf(speechAvailable && text.isEmpty()) }
+    var speechTarget by rememberSaveable { mutableStateOf<String?>(null) }
+    val target = "${state.active?.id}/${state.active?.profile}/${state.sessionId}"
+    var focusAfterSwitch by remember { mutableStateOf(false) }
+    val speech = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val words = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (result.resultCode == Activity.RESULT_OK && !words.isNullOrBlank() && speechTarget == target) {
+            if (local) changeLocal(text + words) else vm.setDraft(text + words)
+            voice = false
+        }
+        speechTarget = null
+    }
     val hint = when {
         local -> "写下想法，仅存本机"
         !state.connected -> "先写草稿，连接后发送"
@@ -187,36 +224,54 @@ internal fun ChatComposer(state: HermesState, vm: HermesViewModel, ready: Boolea
         !vm.canSubmit() -> "写下下一条消息…"
         else -> "给小星发消息…"
     }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
-        .background(c.cardBackground, RoundedCornerShape(27.dp)).padding(3.dp),
-        verticalAlignment = Alignment.Bottom) {
+    val showVoice = voice && speechAvailable && text.isEmpty() && !stop && (ready || !local)
+    val shape = RoundedCornerShape(26.dp)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)
+        .shadow(5.dp, shape, ambientColor = Color.Black.copy(.2f), spotColor = Color.Black.copy(.16f))
+        .background(paper(), shape).padding(2.dp), verticalAlignment = Alignment.Bottom) {
         if (local) ChatIcon(Icons.Outlined.Add, "导入文本到本地记忆", ready, onClick = importText)
         else ChatIcon(Icons.Outlined.Tune, "选择模型", onClick = model)
-        key(state.active?.id, state.active?.profile) {
-            BasicTextField(text, if (local) changeLocal else vm::setDraft,
-                modifier = Modifier.weight(1f).padding(vertical = 12.dp).semantics { contentDescription = hint },
-                enabled = !local || ready, maxLines = 5, cursorBrush = SolidColor(c.primary),
-                textStyle = TextStyle(color = c.labelPrimary, fontSize = 16.sp, lineHeight = 24.sp),
-                decorationBox = { field ->
-                    Box {
-                        if (text.isEmpty()) Text(hint, fontSize = 15.sp, lineHeight = 24.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, color = c.labelSecondary)
-                        field()
-                    }
-                })
-        }
-        Box(Modifier.size(48.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button) {
-            when {
-                stop -> vm.stop()
-                local -> save()
-                else -> vm.send(text.trim())
+        if (showVoice) {
+            Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(shape).clickable {
+                speechTarget = target
+                try { speech.launch(speechIntent) }
+                catch (_: android.content.ActivityNotFoundException) { voice = false; speechTarget = null }
+                catch (_: SecurityException) { voice = false; speechTarget = null }
+            }, contentAlignment = Alignment.Center) {
+                Text("点按说话", color = ink(), fontWeight = FontWeight.Medium, fontSize = 16.sp)
             }
-        }, contentAlignment = Alignment.Center) {
-            Box(Modifier.size(39.dp).background(if (enabled) c.primary else c.labelPrimary.copy(alpha = .08f),
-                CircleShape), contentAlignment = Alignment.Center) {
-                Icon(when { stop -> Icons.Outlined.Stop; local -> Icons.Outlined.Check; else -> Icons.Outlined.ArrowUpward },
-                    when { stop -> "停止任务"; local -> "保存到本机"; else -> "发送消息" },
-                    tint = if (enabled) c.onPrimary else c.labelSecondary)
+            ChatIcon(Icons.Outlined.Keyboard, "键盘输入") { voice = false; focusAfterSwitch = true }
+        } else {
+            key(state.active?.id, state.active?.profile) {
+                BasicTextField(text, if (local) changeLocal else vm::setDraft,
+                    modifier = Modifier.weight(1f).focusRequester(focus).padding(vertical = 12.dp)
+                        .semantics { contentDescription = hint },
+                    enabled = !local || ready, maxLines = 5, cursorBrush = SolidColor(c.primary),
+                    textStyle = TextStyle(color = ink(), fontSize = 16.sp, lineHeight = 24.sp),
+                    decorationBox = { field ->
+                        Box {
+                            if (text.isEmpty()) Text(hint, fontSize = 15.sp, lineHeight = 24.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis, color = muted())
+                            field()
+                        }
+                    })
+            }
+            LaunchedEffect(focusAfterSwitch) {
+                if (focusAfterSwitch) { focus.requestFocus(); keyboard?.show(); focusAfterSwitch = false }
+            }
+            if (!stop && text.isEmpty() && speechAvailable) {
+                ChatIcon(Icons.Outlined.MicNone, "切换到语音输入") { keyboard?.hide(); voice = true }
+            } else {
+                Box(Modifier.size(48.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button) {
+                    when { stop -> vm.stop(); local -> save(); else -> vm.send(text.trim()) }
+                }, contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(38.dp).background(if (enabled) c.primary else ink().copy(.08f),
+                        CircleShape), contentAlignment = Alignment.Center) {
+                        Icon(when { stop -> Icons.Outlined.Stop; local -> Icons.Outlined.Check; else -> Icons.Outlined.ArrowUpward },
+                            when { stop -> "停止任务"; local -> "保存到本机"; else -> "发送消息" },
+                            tint = if (enabled) c.onPrimary else muted())
+                    }
+                }
             }
         }
     }

@@ -9,18 +9,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -32,12 +28,7 @@ import com.xiaoxing.app.data.*
 import io.github.suqi8.coui.kmp.basic.*
 import io.github.suqi8.coui.kmp.preference.*
 import io.github.suqi8.coui.kmp.theme.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.*
 import io.github.suqi8.coui.kmp.overlay.OverlayDialog
-import java.time.LocalDate
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 import android.app.Activity
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -60,9 +51,7 @@ fun XiaoxingApp(vm: AppViewModel = viewModel()) {
     COUITheme(controller = controller) { AppContent(vm) }
 }
 
-private enum class Tab(val label: String, val symbol: String) {
-    CHAT("聊天", "☏"), TODAY("Today", "▣"), MEMORY("记忆", "✧"), IDEA("灵感", "✦")
-}
+internal enum class Tab(val label: String) { CHAT("聊天"), TODAY("Today"), MEMORY("记忆") }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -79,20 +68,20 @@ private fun AppContent(vm: AppViewModel) {
     var tabName by rememberSaveable { mutableStateOf(Tab.CHAT.name) }
     val tab = Tab.valueOf(tabName)
     var route by rememberSaveable { mutableStateOf("") }
-    var fromChat by rememberSaveable { mutableStateOf(false) }
-    fun chatRoute(target: String) {
-        fromChat = true
+    var fromHome by rememberSaveable { mutableStateOf(false) }
+    fun homeRoute(target: String) {
+        fromHome = true
         route = target
     }
     fun navigateBack() {
-        if (fromChat || route == "settings") {
+        if (fromHome || route == "settings") {
             route = ""
-            fromChat = false
+            fromHome = false
         } else route = "settings"
     }
     var editing by remember { mutableStateOf<Note?>(null) }
     var detail by remember { mutableStateOf<Note?>(null) }
-    var input by rememberSaveable { mutableStateOf("") }
+    var ideas by rememberSaveable { mutableStateOf(false) }
     var notice by rememberSaveable { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val picker = androidx.activity.compose.rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -138,124 +127,86 @@ private fun AppContent(vm: AppViewModel) {
         tab == Tab.CHAT -> "小星"
         else -> tab.label
     }
-    val inChat = route.isEmpty() && editing == null && detail == null && tab == Tab.CHAT
+    val home = route.isEmpty() && editing == null && detail == null
     var localChatDraft by rememberSaveable { mutableStateOf("") }
-    Scaffold(
-        topBar = {
-            if (inChat) ChatHeader(remote, hermes, settings = { route = "settings" },
-                search = { chatRoute("search") }, environment = { chatRoute("service") })
-            else TopAppBar(title = title, subtitle = "",
-                navigationIcon = {
-                    if (route.isNotEmpty() || editing != null || detail != null) IconButton(onClick = {
-                        when { editing != null -> editing = null; detail != null -> detail = null
-                            else -> navigateBack() }
-                    }) { Text("‹", fontSize = 32.sp) }
-                    else IconButton(onClick = { route = "settings" }) { Text("⚙", fontSize = 24.sp) }
-                }, actions = {
-                    if (route.isEmpty() && detail == null && editing == null) {
-                        IconButton(onClick = { route = "search" }) { Text("⌕", fontSize = 28.sp) }
-                        if (ready && tab != Tab.CHAT) IconButton(onClick = {
-                            editing = Note(kind = when(tab) { Tab.TODAY -> NoteKind.TASK; Tab.MEMORY -> NoteKind.MEMORY; else -> NoteKind.IDEA }, title = "")
-                        }) { Text("+", fontSize = 28.sp) }
+    val pages = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    fun prompt(text: String) {
+        val draft = if (remote.active == null) localChatDraft else remote.draft
+        val next = if (draft.isBlank()) text else "$draft\n$text"
+        if (remote.active == null) localChatDraft = next else hermes.setDraft(next)
+        ideas = false
+        pages.removeState("ideas")
+        tabName = Tab.CHAT.name
+    }
+    fun add(kind: NoteKind) { editing = Note(kind = kind, title = "") }
+    fun importText() { picker.launch(arrayOf("text/plain", "text/markdown")) }
+    val ime = WindowInsets.isImeVisible
+    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 480
+    Box(Modifier.fillMaxSize().then(if (home) Modifier.background(skyBrush()) else Modifier.background(pageColor()))) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .statusBarsPadding().navigationBarsPadding().imePadding()) {
+            if (!home) PageHeader(title) {
+                when {
+                    editing != null -> editing = null
+                    detail != null -> detail = null
+                    else -> navigateBack()
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                when {
+                    editing != null -> Editor(editing!!, { vm.save(it); editing = null }, { editing = null })
+                    detail != null -> NoteDetail(detail!!, { editing = detail; detail = null }, { vm.delete(detail!!.id); detail = null })
+                    route == "search" -> SearchPage(notes, { detail = it })
+                    route == "service" -> HermesConnectionPage(hermes)
+                    route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
+                    route == "settings" -> SettingsHome(name, remote, vm, { route = it })
+                    route.isNotEmpty() -> SettingsPage(route, vm, notes, { route = it }, { notice = it })
+                    tab == Tab.CHAT && (remote.active != null || ready) -> pages.SaveableStateProvider(tab.name) {
+                        val small = compact || ime
+                        ChatPage(remote, hermes, name, notes, small, openNote = { detail = it },
+                            environment = { homeRoute("service") })
+                        ChatHeader(remote, hermes, small, settings = { route = "settings" },
+                            search = { homeRoute("search") }, environment = { homeRoute("service") })
                     }
-                }, showDivider = false)
-        },
-        bottomBar = {
-            if (route.isEmpty() && editing == null && detail == null) Column(Modifier.imePadding()) {
-                if (inChat) {
-                    ChatComposer(remote, hermes, ready, localChatDraft, { localChatDraft = it },
-                        save = {
-                            vm.save(Note(kind = NoteKind.MESSAGE, title = localChatDraft.trim()))
-                            localChatDraft = ""
-                        },
-                        importText = { picker.launch(arrayOf("text/plain", "text/markdown")) },
-                        model = { chatRoute("model") })
-                } else Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (ready) IconButton(onClick = { picker.launch(arrayOf("text/plain", "text/markdown")) }) { Text("+", fontSize = 26.sp) }
-                    Field(input, { input = it }, when(tab) {
-                        Tab.TODAY -> "添加今天的安排…"
-                        Tab.MEMORY -> "记住一件小事…"
-                        else -> "想到什么，随手记…"
-                    }, Modifier.weight(1f))
-                    IconButton(onClick = {
-                        if (input.isNotBlank() && ready) {
-                            val kind = when(tab) {
-                                Tab.TODAY -> NoteKind.TASK
-                                Tab.MEMORY -> NoteKind.MEMORY
-                                else -> NoteKind.IDEA
-                            }
-                            vm.save(Note(kind = kind, title = input.trim()))
-                            input = ""
+                    readFailed -> Column(Modifier.padding(24.dp)) {
+                        Text("无法读取笔记，已暂停写入以保护原始数据。")
+                        TextButton(text = "重新读取", onClick = { vm.reload() })
+                        if (hasBackup) {
+                            Text("恢复会保留损坏文件。备份可能缺少最近一次修改。")
+                            TextButton(text = "恢复上一份备份", onClick = { vm.reload(recover = true) })
                         }
-                    }) { Text("↑", color = colors.primary, fontSize = 26.sp) }
-                }
-                if (!inChat || !WindowInsets.isImeVisible) FloatingNavigationBar {
-                    Tab.entries.forEach { target ->
-                        FloatingNavigationBarItem(selected = tab == target, onClick = { tabName = target.name },
-                            icon = when(target) { Tab.CHAT -> Icons.Outlined.ChatBubbleOutline; Tab.TODAY -> Icons.Outlined.CalendarToday; Tab.MEMORY -> Icons.Outlined.AutoAwesome; Tab.IDEA -> Icons.Outlined.Lightbulb },
-                            label = target.label)
+                    }
+                    !ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("正在打开你的笔记…") }
+                    else -> pages.SaveableStateProvider(tab.name) {
+                        if (tab == Tab.TODAY) TodayPage(notes, add = { add(NoteKind.TASK) },
+                            toggle = { vm.save(it.copy(done = !it.done, updated = now())) },
+                            open = { detail = it }, route = ::homeRoute, ask = ::prompt)
+                        else MemoryPage(notes, showHero, vm::hideHero, add = { add(NoteKind.MEMORY) },
+                            importText = ::importText, apps = { homeRoute("apps") },
+                            chat = { tabName = Tab.CHAT.name }, open = { detail = it })
                     }
                 }
+                if (home && tab != Tab.CHAT && !ime) {
+                    HomeDock(tab, { tabName = it.name }, { ideas = true }, Modifier.align(Alignment.BottomCenter))
+                }
+            }
+            if (home && tab == Tab.CHAT) {
+                ChatComposer(remote, hermes, ready, localChatDraft, { localChatDraft = it },
+                    save = {
+                        vm.save(Note(kind = NoteKind.MESSAGE, title = localChatDraft.trim()))
+                        localChatDraft = ""
+                    }, importText = ::importText, model = { homeRoute("model") })
+                if (!ime) HomeDock(tab, { tabName = it.name }, { ideas = true })
             }
         }
-    ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
-            when {
-                editing != null -> Editor(editing!!, { vm.save(it); editing = null }, { editing = null })
-                detail != null -> NoteDetail(detail!!, { editing = detail; detail = null }, { vm.delete(detail!!.id); detail = null })
-                route == "search" -> SearchPage(notes, { detail = it })
-                route == "service" -> HermesConnectionPage(hermes)
-                route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
-                inChat && (remote.active != null || ready) -> ChatPage(remote, hermes, name, notes,
-                    openNote = { detail = it }, environment = { chatRoute("service") })
-                route.isNotEmpty() -> SettingsPage(route, vm, notes, { route = it }, { notice = it })
-                readFailed -> Column(Modifier.padding(24.dp)) {
-                    Text("无法读取笔记，已暂停写入以保护原始数据。")
-                    TextButton(text = "重新读取", onClick = { vm.reload() })
-                    if (hasBackup) {
-                        Text("恢复会保留损坏文件。备份可能缺少最近一次修改。")
-                        TextButton(text = "恢复上一份备份", onClick = { vm.reload(recover = true) })
-                    }
-                }
-                !ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("正在打开你的笔记…") }
-                else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    when(tab) {
-                        Tab.CHAT -> Unit // Rendered by ChatPage above.
-                        Tab.TODAY -> {
-                            item { Text(LocalDate.now().format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)), fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption("慢慢来，$name。今天也可以很从容。") }
-                            item { Panel {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("📅 今日安排", fontWeight = FontWeight.SemiBold); Caption("${notes.count { it.kind == NoteKind.TASK && !it.done }} 件待办") }
-                                if (notes.none { it.kind == NoteKind.TASK }) EmptyCopy("今天还没有安排", "点右上角 +，或者在下方输入一件要做的事。")
-                                notes.filter { it.kind == NoteKind.TASK }.forEach { note ->
-                                    SwitchPreference(checked = note.done, onCheckedChange = { vm.save(note.copy(done = it, updated = now())) }, title = note.title, summary = if(note.done) "已完成" else "待完成 · 点此查看详情")
-                                    TextButton(text = "查看安排", onClick = { detail = note })
-                                }
-                            } }
-                            item { Panel { Text("Hermes 定时任务", fontWeight = FontWeight.SemiBold); Caption("本地待办与服务端自动任务分别管理。手机本机实例停止时不保证定时执行。"); TextButton(text = "管理定时任务", onClick = { route = "jobs" }); TextButton(text = "运行环境", onClick = { route = "service" }) } }
-                            item { Panel { Text("今天不用赶。做完一件事，也记得给自己留一点休息时间。", lineHeight = 26.sp) } }
-                        }
-                        Tab.MEMORY -> {
-                            if (showHero) item { Panel {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("小星的记忆", fontSize = 22.sp, fontWeight = FontWeight.Bold); TextButton(text = "收起", onClick = vm::hideHero) }
-                                Text("给小星一些可参考的信息。\n它知道得越多，就越能帮到你。", lineHeight = 26.sp)
-                                Entry("↥", "上传文件", "导入纯文本或 Markdown，不超过 1 MB") { picker.launch(arrayOf("text/plain", "text/markdown")) }
-                                Entry("⌘", "设置连接应用", "管理小星可以访问的来源") { route = "apps" }
-                                Entry("☏", "和小星聊聊", "从一次对话开始") { tabName = Tab.CHAT.name }
-                            } }
-                            if (notes.none { it.kind == NoteKind.MEMORY }) item { Panel { EmptyCopy("故事，从这里开始", "添加关于你的偏好、约定和值得记住的小事。内容只保存在本机。"); TextButton(text = "添加第一条记忆", onClick = { editing = Note(kind = NoteKind.MEMORY, title = "") }) } }
-                            items(notes.filter { it.kind == NoteKind.MEMORY }, key = { it.id }) { NoteCard(it) { detail = it } }
-                        }
-                        Tab.IDEA -> {
-                            item { TextButton(text = "+  记下一个新想法", onClick = { editing = Note(kind = NoteKind.IDEA, title = "") }, modifier = Modifier.fillMaxWidth()) }
-                            if(notes.none { it.kind == NoteKind.IDEA }) item { Panel { EmptyCopy("灵感，不必马上有答案", "一个念头、一句喜欢的话、一个以后想做的项目，都可以放在这里。") } }
-                            items(notes.filter { it.kind == NoteKind.IDEA }, key = { it.id }) { NoteCard(it) { detail = it } }
-                        }
-                    }
-                }
-            }
+        if (ideas && home) pages.SaveableStateProvider("ideas") {
+            InspirationSheet(notes, ready, dismiss = {
+                ideas = false
+                pages.removeState("ideas")
+            }, choose = ::prompt, add = { add(NoteKind.IDEA) }, open = { detail = it })
         }
         if (notice != null || error != null) WindowNotice(notice ?: error.orEmpty()) { notice = null; vm.error.value = null }
-        if(remote.error != null) WindowNotice(remote.error.orEmpty(), hermes::clearError)
+        if (remote.error != null) WindowNotice(remote.error.orEmpty(), hermes::clearError)
     }
 }
 
@@ -312,10 +263,6 @@ private fun logcatTail(lines: Int = 300): String = try {
     com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus.redact(text).ifBlank { "（无）" }
 } catch (e: Exception) {
     "读取失败：${e.message}"
-}
-@Composable
-private fun Entry(symbol: String, title: String, summary: String, action: () -> Unit) {
-    ArrowPreference(title = title, summary = summary, startAction = { Text(symbol, fontSize = 22.sp) }, onClick = action)
 }
 @Composable
 private fun Field(value: String, change: (String) -> Unit, label: String, modifier: Modifier = Modifier) {
@@ -386,33 +333,6 @@ private fun SettingsPage(route: String, vm: AppViewModel, notes: List<Note>, ope
     var newName by rememberSaveable { mutableStateOf(name) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         when(route) {
-            "settings" -> {
-                item { PreferenceCategory(title = "账号"); Card { CardListGroup { item { ArrowPreference(title = name, summary = "本机个人资料 · 未登录云端账号", onClick = { open("account") }) } } } }
-                item { Panel { Text("和小星一起，把生活理清楚", fontSize = 18.sp, fontWeight = FontWeight.SemiBold); Caption("本地优先，连接由你决定。"); TextButton(text = "配置 Hermes 服务", onClick = { open("service") }) } }
-                item { PreferenceCategory(title = "订阅"); Card { CardListGroup {
-                    item { ArrowPreference(title = "订阅", summary = "未连接账号服务", onClick = { open("subscription") }) }
-                    item { ArrowPreference(title = "模型", summary = "未配置", onClick = { open("model") }) }
-                    item { ArrowPreference(title = "用量与重置", summary = "以服务端记录为准", onClick = { open("usage") }) }
-                } } }
-                item { PreferenceCategory(title = "连接器"); Card { CardListGroup {
-                    item { ArrowPreference(title = "连接应用", onClick = { open("apps") }) }
-                    item { ArrowPreference(title = "连接设备", onClick = { open("devices") }) }
-                    item { ArrowPreference(title = "技能", onClick = { open("skills") }) }
-                    item { ArrowPreference(title = "连接聊天工具", onClick = { open("tools") }) }
-                } } }
-                item { PreferenceCategory(title = "通用"); Card { CardListGroup {
-                    item { ArrowPreference(title = "外观", summary = when(mode) { "light" -> "浅色"; "dark" -> "深色"; else -> "跟随系统" }, onClick = { open("appearance") }) }
-                    item { ArrowPreference(title = "消息通知", summary = "在系统设置中管理通知权限", onClick = { context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)) }) }
-                    item { ArrowPreference(title = "后台服务与优化", summary = "当前没有运行后台连接", onClick = { open("background") }) }
-                    item { ArrowPreference(title = "分享链接管理", onClick = { open("shares") }) }
-                } } }
-                item { PreferenceCategory(title = "其他"); Card { CardListGroup {
-                    item { ArrowPreference(title = "诊断日志", summary = "查看并复制运行日志，便于反馈问题", onClick = { open("logs") }) }
-                    item { ArrowPreference(title = "关于小星", onClick = { open("about") }) }
-                    item { ArrowPreference(title = "联系支持", summary = "查看反馈所需信息", onClick = { open("support") }) }
-                } } }
-                item { Caption("小星 ${BuildConfig.VERSION_NAME} · Hermes Android") }
-            }
             "account" -> {
                 item { Panel { Field(newName, { newName = it }, "你的称呼"); Caption("仅修改此设备的称呼，不代表云端登录。") } }
                 item { TextButton(text = "保存称呼", enabled = newName.isNotBlank(), onClick = { vm.setName(newName.trim()); notice("称呼已保存") }, modifier = Modifier.fillMaxWidth()) }
@@ -429,7 +349,7 @@ private fun SettingsPage(route: String, vm: AppViewModel, notes: List<Note>, ope
             "logs" -> item { DiagnosticsPanel() }
             "background" -> item { Panel { Text("后台连接未启动", fontSize = 20.sp, fontWeight = FontWeight.Bold); Text("接入服务后，后台持续连接需要前台服务和常驻通知。当前版本不会悄悄启动后台任务。", lineHeight = 27.sp); TextButton(text = "打开应用系统设置", onClick = { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:${context.packageName}"))) }) } }
             "shares" -> item { Panel { EmptyCopy("还没有分享链接", "本机笔记未上传，也未生成公开链接。接入分享服务后才能创建、查看和撤销链接。") } }
-            "about" -> item { Panel { Text("✦ 小星", fontSize = 32.sp, fontWeight = FontWeight.Bold); Text("Hermes Android", fontSize = 18.sp); Caption("版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"); Text("一个安静、亲切的生活搭子。\n聊天、安排、记忆和灵感，都有自己的位置。", lineHeight = 28.sp); Caption("界面使用 COUI 2.1.0（Apache-2.0）\n本机已保存 ${notes.size} 条内容。\n当前为本地应用骨架，远程能力尚未接入。") } }
+            "about" -> item { Panel { Text("✦ 小星", fontSize = 32.sp, fontWeight = FontWeight.Bold); Text("Hermes Android", fontSize = 18.sp); Caption("版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"); Text("一个安静、亲切的生活搭子。\n聊天、安排、记忆和灵感，都有自己的位置。", lineHeight = 28.sp); Caption("界面使用 COUI 2.1.0（Apache-2.0）\n本机已保存 ${notes.size} 条内容。\n可在运行环境中管理 Hermes 连接。") } }
             "support" -> item { Panel { EmptyCopy("反馈与支持", "项目尚未配置公开支持渠道。报告问题时，请附上版本号、复现步骤、预期结果和实际结果，不要附带密钥或私人笔记。"); TextButton(text = "分享诊断信息", onClick = { context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "小星 ${BuildConfig.VERSION_NAME}\nAndroid ${android.os.Build.VERSION.RELEASE}\n问题描述：\n复现步骤：\n预期结果：\n实际结果："), "分享诊断信息")) }) } }
         }
     }

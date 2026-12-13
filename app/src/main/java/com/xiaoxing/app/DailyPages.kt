@@ -1,0 +1,269 @@
+package com.xiaoxing.app
+
+import android.icu.util.Calendar
+import android.icu.util.ChineseCalendar
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.NoteAdd
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.xiaoxing.app.data.Note
+import com.xiaoxing.app.data.NoteKind
+import io.github.suqi8.coui.kmp.theme.COUITheme
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlinx.coroutines.delay
+
+private val card = RoundedCornerShape(24.dp)
+private val pagePadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 108.dp)
+
+@Composable
+internal fun GlassCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier.fillMaxWidth().clip(card).background(paper().copy(alpha = .76f))
+        .border(1.dp, paper().copy(alpha = .36f), card).padding(17.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+}
+
+@Composable
+internal fun ActionLabel(text: String, modifier: Modifier = Modifier, primary: Boolean = false, enabled: Boolean = true, click: () -> Unit) {
+    Box(modifier.clip(RoundedCornerShape(13.dp))
+        .background(if (primary && enabled) Color(0xff009cde) else ink().copy(alpha = .07f))
+        .clickable(enabled = enabled, onClick = click).heightIn(min = 42.dp).padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center) {
+        Text(text, color = if (!enabled) muted() else if (primary) Color.White else ink(), fontSize = 15.sp,
+            fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+    }
+}
+
+@Composable
+internal fun MemoryPage(notes: List<Note>, showHero: Boolean, hide: () -> Unit, add: () -> Unit,
+                        importText: () -> Unit, apps: () -> Unit, chat: () -> Unit, open: (Note) -> Unit) {
+    val memories = remember(notes) { notes.filter { it.kind == NoteKind.MEMORY }.sortedByDescending { it.updated } }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        item { HomeTitle("记忆", Icons.AutoMirrored.Outlined.NoteAdd, "添加记忆", add) }
+        if (showHero) item {
+            val shades = if (COUITheme.colorScheme.isDark) listOf(Color(0xff255c88), Color(0xff223b55))
+                else listOf(Color(0xff62aff1), Color(0xffc8e3fa))
+            Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(shades), card).padding(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.fillMaxWidth().heightIn(min = 36.dp), contentAlignment = Alignment.Center) {
+                    Text("小星的记忆", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                    Box(Modifier.align(Alignment.CenterEnd).size(38.dp).clip(CircleShape).clickable(onClick = hide),
+                        contentAlignment = Alignment.Center) {
+                        Icon(Icons.Outlined.Close, "收起", Modifier.size(28.dp).background(Color.White.copy(.19f),
+                            CircleShape).padding(5.dp), tint = Color.White)
+                    }
+                }
+                Text("记下偏好和约定。导入的内容只保存在本机。", Modifier.padding(bottom = 5.dp),
+                    fontSize = 12.sp, color = if (COUITheme.colorScheme.isDark) Color.White else Color(0xff153d60))
+                MemoryAction(Icons.Outlined.UploadFile, Color(0xffebe6fb), "上传文件", importText)
+                MemoryAction(Icons.Outlined.Route, Color(0xffe5f5e9), "设置连接应用", apps)
+                MemoryAction(Icons.Outlined.ChatBubbleOutline, Color(0xffe2effc), "和小星聊聊", chat)
+                Spacer(Modifier.height(0.dp))
+            }
+        }
+        if (memories.isEmpty()) item {
+            GlassCard {
+                Crown()
+                Text("我对你的了解", color = ink(), fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                Text("从一件小事开始吧。比如，你喜欢怎样度过一个安静的早晨？", color = muted(), fontSize = 14.sp, lineHeight = 22.sp)
+                ActionLabel("添加第一条记忆", Modifier.fillMaxWidth(), click = add)
+            }
+        }
+        items(memories, key = { it.id }) { note ->
+            GlassCard(Modifier.clip(card).clickable { open(note) }) {
+                Crown()
+                Text(note.title, color = ink(), fontSize = 18.sp, fontWeight = FontWeight.Medium,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text("更新于 ${note.updated}", color = muted(), fontSize = 12.sp)
+                if (note.body.isNotEmpty()) {
+                    Spacer(Modifier.fillMaxWidth().height(1.dp).background(ink().copy(.05f)))
+                    Text(note.body, color = muted(), fontSize = 14.sp, lineHeight = 21.sp, maxLines = 10,
+                        overflow = TextOverflow.Ellipsis)
+                }
+                Text("展开全文", color = accent(), fontSize = 14.sp)
+            }
+        }
+        if (!showHero) item { ActionLabel("从文件导入记忆", Modifier.fillMaxWidth(), click = importText) }
+    }
+}
+
+@Composable private fun Crown() {
+    Canvas(Modifier.size(24.dp, 18.dp)) {
+        drawPath(androidx.compose.ui.graphics.Path().apply {
+            moveTo(0f, size.height * .2f); lineTo(size.width * .28f, size.height * .44f)
+            lineTo(size.width * .5f, 0f); lineTo(size.width * .72f, size.height * .44f)
+            lineTo(size.width, size.height * .2f); lineTo(size.width * .88f, size.height * .9f)
+            lineTo(size.width * .12f, size.height * .9f); close()
+        }, Color(0xfff8a052))
+    }
+}
+
+@Composable
+private fun MemoryAction(icon: ImageVector, shade: Color, title: String, action: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(paper().copy(.64f))
+        .clickable(onClick = action).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Icon(icon, null, Modifier.size(44.dp).background(Brush.verticalGradient(listOf(shade, paper().copy(.4f))),
+            RoundedCornerShape(12.dp)).padding(11.dp), tint = Color(0xff2c3841))
+        Text(title, Modifier.weight(1f), color = ink(), fontSize = 16.sp)
+        Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp), tint = muted())
+    }
+}
+
+private data class LunarDate(val month: String, val day: Int, val days: Int) {
+    val label get() = month + when (day) {
+        10 -> "初十"
+        20 -> "二十"
+        30 -> "三十"
+        else -> listOf("初", "十", "廿")[day / 10] + "〇一二三四五六七八九"[day % 10]
+    }
+}
+
+private fun lunarDate(date: LocalDate): LunarDate {
+    val calendar = ChineseCalendar(android.icu.util.TimeZone.getTimeZone("Asia/Shanghai"))
+    calendar.timeInMillis = date.atTime(12, 0).atZone(ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli()
+    val month = (if (calendar.get(Calendar.IS_LEAP_MONTH) == 1) "闰" else "") +
+        "正二三四五六七八九十冬腊"[calendar.get(Calendar.MONTH)] + "月"
+    return LunarDate(month, calendar.get(Calendar.DAY_OF_MONTH), calendar.getActualMaximum(Calendar.DAY_OF_MONTH))
+}
+
+@Composable
+internal fun TodayPage(notes: List<Note>, add: () -> Unit, toggle: (Note) -> Unit, open: (Note) -> Unit,
+                       route: (String) -> Unit, ask: (String) -> Unit) {
+    val time by produceState(LocalDateTime.now()) {
+        while (true) { value = LocalDateTime.now(); delay(30_000) }
+    }
+    val today = time.toLocalDate()
+    var index by rememberSaveable(today) { mutableIntStateOf(today.dayOfWeek.value - 1) }
+    val week = remember(today) { calendarWeek(today).map { it to lunarDate(it) } }
+    val (day, lunar) = week[index]
+    val tasks = remember(notes) { notes.filter { it.kind == NoteKind.TASK } }
+    val done = tasks.count { it.done }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        item { HomeTitle("Today", Icons.Outlined.Tune, "管理定时任务") { route("jobs") } }
+        item {
+            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(today.format(DateTimeFormatter.ofPattern("M 月 d 日 · EEEE", Locale.CHINA)), color = muted(), fontSize = 13.sp)
+                Text(when (time.hour) { in 5..11 -> "早间简报"; in 12..17 -> "午后简报"; else -> "晚间简报" },
+                    color = ink(), fontSize = 15.sp)
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth().background(paper().copy(.66f), RoundedCornerShape(28.dp))
+                .padding(horizontal = 16.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.Checklist, null, tint = ink())
+                Text(if (tasks.isEmpty()) "今天还没有安排" else "本机待办 · 已完成 $done / ${tasks.size}",
+                    Modifier.weight(1f).padding(horizontal = 8.dp), fontSize = 14.sp, color = ink())
+                Text("添加", Modifier.clip(CircleShape).background(Color(0xff009cde)).clickable(onClick = add)
+                    .padding(horizontal = 13.dp, vertical = 7.dp), fontSize = 14.sp, color = Color.White)
+            }
+        }
+        item {
+            GlassCard {
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val density = androidx.compose.ui.platform.LocalDensity.current
+                    val width = maxOf(41.dp * density.fontScale, (maxWidth - 24.dp) / 7)
+                    val scroller = rememberScrollState()
+                    LaunchedEffect(index, maxWidth) {
+                        scroller.scrollTo(with(density) { ((width + 4.dp) * index - (maxWidth - width) / 2).roundToPx() }.coerceAtLeast(0))
+                    }
+                    Row(Modifier.horizontalScroll(scroller), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        week.forEachIndexed { position, (date, info) ->
+                            val active = position == index
+                            val highlight = if (COUITheme.colorScheme.isDark) Color(0xff75e5d1) else Color(0xff097b71)
+                            val shape = RoundedCornerShape(6.dp)
+                            Column(Modifier.width(width).clip(shape)
+                                .background(if (active) Color(0x3339c6ad) else paper().copy(.75f))
+                                .border(1.dp, if (active) Color(0xff58beaf) else ink().copy(.05f), shape)
+                                .selectable(active) { index = position }.padding(vertical = 7.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("周${"一二三四五六日"[position]}", color = if (active) highlight else muted(), fontSize = 11.sp, lineHeight = 17.sp)
+                                Text("${date.monthValue}/${date.dayOfMonth}", fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp, lineHeight = 19.sp, color = if (active) highlight else ink(), maxLines = 1)
+                                Text(info.label, fontSize = 9.sp, lineHeight = 15.sp, color = if (active) highlight else muted(), maxLines = 1)
+                                Text(if (date == today) "今天" else if (info.day == 1) "月首" else "·",
+                                    fontSize = 9.sp, lineHeight = 15.sp, color = highlight)
+                            }
+                        }
+                    }
+                }
+                Text("${day.monthValue} 月 ${day.dayOfMonth} 日是农历${lunar.label}，${lunar.month}共 ${lunar.days} 天。下个月从 ${shortDate(day.plusDays((lunar.days - lunar.day + 1).toLong()))} 开始。",
+                    color = muted(), fontSize = 14.sp, lineHeight = 21.sp)
+                Row(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ActionLabel("规划这一天", Modifier.weight(1.35f), true) {
+                        ask("请帮我规划 $day 的日程，先问我这天有哪些必须完成的事。")
+                    }
+                    ActionLabel("问问 Today", Modifier.weight(1f)) { ask("关于 $day（农历${lunar.label}），我想了解") }
+                }
+            }
+        }
+        items(tasks, key = { it.id }) { note ->
+            Row(Modifier.fillMaxWidth().clip(card).background(paper().copy(.78f)).clickable { open(note) }
+                .padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(if (note.done) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                    if (note.done) "标记待完成" else "标记完成", Modifier.size(48.dp).clip(CircleShape)
+                        .clickable { toggle(note) }.padding(12.dp), tint = accent())
+                Text(note.title, Modifier.weight(1f), color = if (note.done) muted() else ink(), fontSize = 16.sp)
+                Icon(Icons.Outlined.ChevronRight, null, tint = muted())
+            }
+        }
+        item {
+            val start = day.minusDays((lunar.day - 1).toLong())
+            GlassCard {
+                Text("农历节律", color = accent(), fontSize = 12.sp)
+                Text("${lunar.month}共 ${lunar.days} 天，${shortDate(day)} 是第 ${lunar.day} 天",
+                    fontSize = 16.sp, color = ink(), fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.fillMaxWidth().height(9.dp).clip(CircleShape).background(ink().copy(.1f))) {
+                    Spacer(Modifier.fillMaxHeight().fillMaxWidth(lunar.day.toFloat() / lunar.days)
+                        .background(Brush.horizontalGradient(listOf(Color(0x6649c7c6), Color(0xff3fb6f2)))))
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    listOf("初一", "初十", "二十", if (lunar.days == 30) "三十" else "廿九").forEach {
+                        Text(it, fontSize = 12.sp, color = muted())
+                    }
+                }
+                listOf("本月初一" to start, "本月最后一天" to start.plusDays(lunar.days - 1L),
+                    "下月初一" to start.plusDays(lunar.days.toLong())).forEach { (label, date) ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(label, fontSize = 13.sp, color = muted())
+                        Text(date.toString(), fontSize = 13.sp, color = ink())
+                    }
+                }
+            }
+        }
+        item {
+            GlassCard {
+                Text("Hermes 定时任务", color = ink(), fontSize = 17.sp)
+                Text("本机待办只用于记录。自动执行需要连接支持定时任务的服务。", color = muted(), fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionLabel("管理定时任务", Modifier.weight(1f)) { route("jobs") }
+                    ActionLabel("运行环境", Modifier.weight(1f)) { route("service") }
+                }
+            }
+        }
+    }
+}

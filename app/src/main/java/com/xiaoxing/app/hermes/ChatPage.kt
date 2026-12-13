@@ -19,7 +19,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import com.xiaoxing.app.*
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -34,7 +37,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, notes: List<Note>,
+internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, notes: List<Note>, compact: Boolean,
                       openNote: (Note) -> Unit, environment: () -> Unit) {
     val local = state.active == null
     val records = remember(notes, local) {
@@ -46,8 +49,11 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
             (state.runStatus.isNotBlank() && state.runStatus != "completed" || state.events.isNotEmpty())
     val empty = records.isEmpty() && state.messages.isEmpty() && tail.prompt == null && tail.reply == null && !hasTask
     val c = COUITheme.colorScheme
+    val header = if (compact) 56.dp else 96.dp
+    val offline = !local && !state.connected
     Column(Modifier.fillMaxSize()) {
-        if (!local && !state.connected) {
+        if (offline) {
+            Spacer(Modifier.height(header))
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).background(c.cardBackground, RoundedCornerShape(18.dp))
                 .padding(start = 14.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(when {
@@ -60,6 +66,7 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
         }
         key(state.active?.id, state.active?.profile, state.sessionId) {
             if (empty && !state.hasOlderMessages) {
+                if (!offline) Spacer(Modifier.height(header))
                 Welcome(name, local, state.connected, state.draft.isBlank(), environment, vm::setDraft)
             } else Box(Modifier.weight(1f).fillMaxWidth()) {
                 // Index zero is the live edge. Growing replies stay pinned until the reader scrolls away.
@@ -71,7 +78,7 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
                     if (newest != null || state.sentPrompt != null) list.scrollToItem(0)
                 }
                 LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = if (offline) 10.dp else header, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Top)) {
                     if (hasTask) item("task") {
                         CompositionLocalProvider(LocalContentColor provides c.labelPrimary) { TaskPanel(state, vm) }
@@ -98,7 +105,7 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
                 }
             }
         }
-        if (!local) Text("AI 回复请核实 · 断网不会停止远端任务", Modifier.fillMaxWidth(),
+        if (!local && hasTask && !state.taskSettled) Text("断网不会停止远端任务", Modifier.fillMaxWidth(),
             color = c.labelSecondary, textAlign = TextAlign.Center, fontSize = 11.sp)
     }
 }
@@ -107,27 +114,25 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
 private fun ColumnScope.Welcome(name: String, local: Boolean, connected: Boolean, blank: Boolean,
                                 environment: () -> Unit, fill: (String) -> Unit) {
     val c = COUITheme.colorScheme
-    LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(24.dp),
+    LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally) {
         item {
-            Box(Modifier.size(76.dp).background(Brush.linearGradient(listOf(c.primary.copy(alpha = .2f),
-                c.primary.copy(alpha = .04f))), CircleShape), contentAlignment = Alignment.Center) {
-                Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(38.dp), tint = c.primary)
+            Column(Modifier.fillMaxWidth().padding(end = 18.dp)
+                .background(paper(), RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp))
+                .padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("你好，$name", color = ink(), fontWeight = FontWeight.Medium, fontSize = 19.sp)
+                Text(when {
+                    local -> "我是小星。现在写下的内容只保存在这台手机上。连接 Hermes 后，就可以和我对话了。"
+                    !connected -> "你可以先写下草稿，连接后再发给我。"
+                    else -> "今天想聊点什么？"
+                }, color = ink(), fontSize = 16.sp, lineHeight = 26.sp)
+                if (local || !connected) {
+                    ActionLabel(if (local) "配置 Hermes" else "查看运行环境", primary = true, click = environment)
+                }
             }
         }
-        item {
-            Text(if (local) "你好，$name" else "今天想聊点什么？", color = c.labelPrimary,
-                fontWeight = FontWeight.SemiBold, fontSize = 25.sp, textAlign = TextAlign.Center)
-        }
-        if (local || !connected) {
-            item {
-                Text(if (local) "在这里写下的内容只保存在手机上。\n连接 Hermes 后，就能和小星对话。"
-                    else "可以先写草稿，或检查当前的运行环境。", color = c.labelSecondary,
-                    fontSize = 15.sp, lineHeight = 23.sp, textAlign = TextAlign.Center)
-            }
-            item { TextButton(text = if (local) "配置 Hermes" else "查看运行环境", onClick = environment) }
-        } else if (blank) {
+        if (!local && connected && blank) {
             item { Text("选择一个开头，编辑后再发送", fontSize = 14.sp, color = c.labelSecondary) }
             items(listOf("帮我安排今天的待办事项", "帮我把这段文字整理成要点", "和我一起想几个新点子")) { prompt ->
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(c.cardBackground)
@@ -143,34 +148,39 @@ private fun ColumnScope.Welcome(name: String, local: Boolean, connected: Boolean
 
 @Composable
 private fun Message(role: String, body: String, time: String? = null, open: (() -> Unit)? = null) {
-    val c = COUITheme.colorScheme
     val mine = role == "user"
-    val shape = if (mine) RoundedCornerShape(20.dp, 20.dp, 5.dp, 20.dp)
-        else RoundedCornerShape(5.dp, 20.dp, 20.dp, 20.dp)
-    val label = when (role) {
-        "assistant" -> "小星"
-        "tool" -> "工具"
-        "system" -> "系统"
-        else -> role
-    }
-    Column(Modifier.fillMaxWidth().padding(start = if (mine) 40.dp else 0.dp, end = if (mine) 0.dp else 14.dp),
-        horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
-        if (!mine) Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(if (role == "assistant") Icons.Outlined.AutoAwesome else Icons.Outlined.Terminal, null,
-                Modifier.size(17.dp), tint = c.primary)
-            Text(label, Modifier.padding(start = 6.dp), fontSize = 13.sp, color = c.labelSecondary)
+    val bubble = if (!mine) paper() else if (COUITheme.colorScheme.isDark) Color(0xff225580) else Color(0xffd6efff)
+    Column(Modifier.fillMaxWidth()) {
+        if (time != null && open != null) {
+            Text(time, Modifier.align(Alignment.CenterHorizontally).clip(CircleShape)
+                .clickable(onClickLabel = "查看记录", onClick = open).padding(12.dp, 8.dp),
+                color = muted(), fontSize = 12.sp)
         }
-        Spacer(Modifier.height(4.dp))
-        Box(Modifier.clip(shape).background(if (mine) c.primary.copy(alpha = if (c.isDark) .22f else .12f) else c.cardBackground)
-            .padding(horizontal = 16.dp, vertical = 12.dp)) {
+        if (!mine && role != "assistant") {
+            Text(when (role) { "tool" -> "工具"; "system" -> "系统"; else -> role },
+                Modifier.padding(bottom = 5.dp), color = muted(), fontSize = 13.sp)
+        }
+        Box(Modifier.align(if (mine) Alignment.End else Alignment.Start)
+            .padding(start = if (mine) 32.dp else 0.dp, end = if (mine) 0.dp else 32.dp)
+            .drawBehind {
+                val edge = if (mine) size.width else 0f
+                val unit = if (mine) -1.dp.toPx() else 1.dp.toPx()
+                val h = size.height
+                drawPath(Path().apply {
+                    moveTo(edge + 6 * unit, h - 10.dp.toPx())
+                    quadraticTo(edge + 12 * unit, h - 3.dp.toPx(), edge + 7 * unit, h + 4.dp.toPx())
+                    lineTo(edge + 23 * unit, h - 2.dp.toPx())
+                    close()
+                }, bubble)
+            }.background(bubble, RoundedCornerShape(20.dp))
+            .then(if (open == null) Modifier else Modifier.clip(RoundedCornerShape(20.dp))
+                .clickable(onClickLabel = "查看记录", onClick = open))
+            .padding(horizontal = 13.dp, vertical = 10.dp)) {
             SelectionContainer {
-                Text(body.ifBlank { "（没有可显示的文本）" }, color = c.labelPrimary, fontSize = 16.sp, lineHeight = 25.sp)
+                Text(body.ifBlank { "（没有可显示的文本）" }, color = ink(), fontSize = 16.sp, lineHeight = 26.sp)
             }
         }
-        if (open != null) {
-            Text("$time · 查看记录", Modifier.clip(RoundedCornerShape(8.dp)).clickable { open() }
-                .padding(vertical = 10.dp, horizontal = 6.dp), color = c.labelSecondary, fontSize = 12.sp)
-        } else if (!mine && body.isNotBlank()) CopyReply(body)
+        if (!mine && body.isNotBlank()) CopyReply(body)
     }
 }
 
