@@ -7,6 +7,8 @@ import com.xiaoxing.app.hermes.runtime.GatewayStatus
 import com.xiaoxing.app.hermes.runtime.GatewayStatusStore
 import com.xiaoxing.app.hermes.runtime.HermesRuntimeService
 import com.xiaoxing.app.hermes.runtime.LocalPhase
+import com.xiaoxing.app.hermes.runtime.LocalModels
+import com.xiaoxing.app.hermes.runtime.ModelEndpoint
 import com.xiaoxing.app.hermes.runtime.LocalRuntimeEngine
 import com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus
 import kotlinx.coroutines.*
@@ -37,6 +39,9 @@ data class HermesState(
     val hasOlderMessages: Boolean = false, val hasMoreSessions: Boolean = false,
     val sentPrompt: SentPrompt? = null,
     val prompts: List<RunPrompt> = emptyList(), val unknownRun: UnknownRun? = null,
+    val localModels: LocalModels = LocalModels(),
+    val modelNotice: String = "",
+    val settingsKind: String = "", val settingsRows: List<SettingRow> = emptyList(),
     val local: LocalRuntimeStatus = LocalRuntimeStatus()) {
     val schedulerUnavailable: Boolean
         get() = active?.local == true && (local.phase != LocalPhase.Running || local.apiOnly)
@@ -48,7 +53,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private val engine = LocalRuntimeEngine(app)
     private val mutable = MutableStateFlow(HermesState())
     val state = mutable.asStateFlow()
-    private var generation = 0
+    @Volatile private var generation = 0
     private var observer: Job? = null
     private var operation: Job? = null
     private var checkpoint: Job? = null
@@ -66,6 +71,9 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private var sessionOffset = 0
     private var messageOffset = 0
     private var persistedMessages: List<RemoteRow>? = null
+    private val diskLock = Any()
+    private var lastWrite = 0L
+    private var nextWrite = 0L
     private var checkpointDirty = false
     private var resuming = false
     private val bufferedEvents = ArrayList<Pair<String, JSONObject>>()
@@ -87,7 +95,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             }
             loadLocalLog()
             GatewayStatusStore.status.value?.let(::applyGatewayStatus)
-            if (active?.local == true && installed) localStart()
+            if (active?.local == true && (installed || engine.needsUpgrade())) localStart()
         } catch (_: Exception) { change { it.copy(error = "无法读取安全配置，请重新配置环境") } }
     }
     private fun canonical(environment: Environment): Environment =
@@ -121,32 +129,43 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             segmentOffsets = saved.optJSONObject("segments")?.let { offsets -> offsets.keys().asSequence().associateWith { offsets.getInt(it) } } ?: emptyMap(),
             messages = if (session.isBlank()) emptyList() else history.load(scope(environment), session)) }
     }
-    private fun persist() {
+    // Capture on Main, encrypt and commit in the background. A synchronous switch may
+    // overtake a queued checkpoint, so an older snapshot must never overwrite a newer one.
+    private fun snapshot(): () -> Unit {
         val s = mutable.value
-        s.active?.let { environment ->
-            store.state(environment.id, JSONObject().put("session", s.sessionId).put("runtimeSession", s.runtimeSessionId)
-                .put("run", s.runId).put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey).put("admission", admission)
-                .put("output", s.output).put("seq", s.lastSeq).put("epoch", s.replayEpoch).put("draft", s.draft)
-                .put("model", s.selectedModel).put("provider", s.selectedProvider)
-                .put("turn", s.streamTurn).put("gap", s.streamGap).put("segments", JSONObject(s.segmentOffsets)), environment.profile)
-            if (s.sessionId.isNotBlank() && s.messages !== persistedMessages) {
-                history.save(scope(environment), s.sessionId, s.messages)
-                persistedMessages = s.messages
+        val environment = s.active ?: return {}
+        val epoch = generation
+        val serial = ++nextWrite
+        val body = pendingBody
+        val key = pendingKey
+        val receipt = admission
+        return {
+            synchronized(diskLock) {
+                if (serial <= lastWrite || generation != epoch) return@synchronized
+                val json = JSONObject().put("session", s.sessionId).put("runtimeSession", s.runtimeSessionId)
+                    .put("run", s.runId).put("status", s.runStatus).put("pending", body).put("key", key).put("admission", receipt)
+                    .put("output", s.output).put("seq", s.lastSeq).put("epoch", s.replayEpoch).put("draft", s.draft)
+                    .put("model", s.selectedModel).put("provider", s.selectedProvider)
+                    .put("turn", s.streamTurn).put("gap", s.streamGap).put("segments", JSONObject(s.segmentOffsets))
+                if (s.sessionId.isNotBlank() && s.messages !== persistedMessages) {
+                    history.save(scope(environment), s.sessionId, s.messages)
+                    persistedMessages = s.messages
+                }
+                store.state(environment.id, json, environment.profile)
+                lastWrite = serial
             }
         }
     }
-    private fun persist(environment: Environment) {
-        val s = mutable.value
-        store.state(environment.id, JSONObject().put("session", s.sessionId).put("runtimeSession", s.runtimeSessionId)
-            .put("run", s.runId).put("status", s.runStatus).put("pending", pendingBody).put("key", pendingKey).put("admission", admission)
-            .put("output", s.output).put("seq", s.lastSeq).put("epoch", s.replayEpoch).put("draft", s.draft)
-            .put("model", s.selectedModel).put("provider", s.selectedProvider)
-            .put("turn", s.streamTurn).put("gap", s.streamGap).put("segments", JSONObject(s.segmentOffsets)), environment.profile)
-        if (s.sessionId.isNotBlank()) {
-            history.save(scope(environment), s.sessionId, s.messages)
-            persistedMessages = s.messages
-        }
+
+    private fun persistNow() = snapshot().invoke()
+
+    private suspend fun persist() {
+        val epoch = generation
+        val commit = snapshot()
+        withContext(Dispatchers.IO) { commit() }
+        checkCurrent(epoch)
     }
+
     private fun checkpointSoon() {
         checkpointDirty = true
         if (checkpoint?.isActive == true) return
@@ -154,7 +173,9 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             do {
                 checkpointDirty = false
                 delay(300)
-                try { persist() } catch (_: Exception) { change { it.copy(error = "无法保存会话恢复状态") } }
+                try { persist() }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { change { it.copy(error = "无法保存会话恢复状态") } }
             } while (checkpointDirty)
         }
     }
@@ -206,7 +227,11 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             require(selectedProtocol == ConnectionProtocol.DASHBOARD || secret.isNotBlank()) { "请输入 API Token" }
             val env = Environment(id ?: UUID.randomUUID().toString(), name.trim(), normalized, local, selectedProtocol,
                 if (selectedProtocol == ConnectionProtocol.DASHBOARD) old?.profile ?: "default" else "default")
-            if (mutable.value.active?.id == id) { persist(); detach() }
+            if (local) {
+                require(secret.length >= 16 && secret.matches(Regex("[A-Za-z0-9._~+/=-]+"))) { "本机 Token 至少 16 位，请仅使用字母、数字或密钥符号" }
+                require(!mutable.value.local.busy) { "请等待本机服务完成操作" }
+            }
+            if (mutable.value.active?.id == id) { persistNow(); detach() }
             store.save(env, secret)
             change { it.copy(environments = store.environments().map(::canonical)) }
             select(env.id)
@@ -221,12 +246,13 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     fun canSubmit(): Boolean = mutable.value.canSwitchChat && "run_submission" in mutable.value.features
     private fun detach() {
         retention = 0
-        generation++; checkpoint?.cancel(); operation?.cancel(); observer?.cancel()
+        synchronized(diskLock) { generation++; persistedMessages = null }
+        checkpoint?.cancel(); operation?.cancel(); observer?.cancel()
         streamApi?.close(); streamApi = null; connection?.close(); connection = null
-        bufferedEvents.clear(); resuming = false; sessionOffset = 0; messageOffset = 0; persistedMessages = null
+        bufferedEvents.clear(); resuming = false; sessionOffset = 0; messageOffset = 0
     }
     fun select(id: String?) {
-        try { persist() } catch (_: Exception) { change { it.copy(error = "无法保存当前任务状态，未切换环境") }; return }
+        try { persistNow() } catch (_: Exception) { change { it.copy(error = "无法保存当前任务状态，未切换环境") }; return }
         val reconnect = mutable.value.connected
         detach()
         store.activate(id)
@@ -235,7 +261,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         mutable.value = HermesState(environments = environments, active = environments.find { it.id == id }, local = local)
         try { restore(mutable.value.active) } catch (_: Exception) { change { it.copy(error = "恢复环境失败") } }
         syncLocalRuntime()
-        if (mutable.value.active?.local == true && engine.isInstalled()) localStart()
+        if (mutable.value.active?.local == true && (engine.isInstalled() || engine.needsUpgrade())) localStart()
         else if (reconnect && id != null && mutable.value.active?.local != true) connect()
     }
     fun switchProfile(profile: String) {
@@ -243,20 +269,24 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         try {
             require(env.protocol == ConnectionProtocol.DASHBOARD) { "只有 Dashboard 支持服务端 Profile" }
             require(profile.trim() in mutable.value.profiles) { "请选择服务器返回的现有 Profile" }
-            persist(env); detach()
+            persistNow(); detach()
             store.save(env.copy(profile = profile.trim()), store.token(env.id))
-            // select() calls persist() with new profile before switching, overwriting its saved draft.
-            // Read the saved state after select() to get the correct draft for the new profile.
             select(env.id)
-            val saved = store.state(env.id, profile.trim())
-            change { it.copy(draft = saved.optString("draft")) }
+            if (mutable.value.active?.profile == profile.trim() && !mutable.value.busy) connect()
         } catch (e: Exception) { change { it.copy(error = e.message ?: "切换 Profile 失败") } }
     }
     fun remove(id: String) {
         try {
+            val local = mutable.value.environments.any { it.id == id && it.local }
+            if (local) require(!mutable.value.local.busy) { "本机服务正在处理操作，请稍后移除" }
             if (mutable.value.active?.id == id) select(null)
             if (mutable.value.active?.id == id) return
-            store.remove(id); history.removeEnvironment(id)
+            if (local && mutable.value.local.phase == LocalPhase.Running) {
+                HermesRuntimeService.stop(getApplication())
+                localStatus { it.advance(LocalPhase.Stopping, "移除环境，正在停止本机网关") }
+            }
+            store.remove(id)
+            synchronized(diskLock) { history.removeEnvironment(id) }
             change { it.copy(environments = store.environments().map(::canonical)) }
         } catch (_: Exception) { change { it.copy(error = "移除环境失败") } }
     }
@@ -281,8 +311,9 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             val profileRows = profileResult.optJSONArray("profiles") ?: JSONArray()
             val profiles = rows(profileRows) { row -> RemoteRow(row.optString("name"), row.optString("name")) }
                 .map { it.id }.filter { it.isNotBlank() }
+            change { it.copy(profiles = profiles.distinct()) }
             require(mutable.value.active?.profile in profiles) { "Dashboard Profile 不存在或当前账号无权访问，请选择已有 Profile" }
-            change { it.copy(connected = true, profiles = profiles, features = setOf("run_submission", "run_stop"),
+            change { it.copy(connected = true, features = setOf("run_submission", "run_stop"),
                 status = "Dashboard 已连接 · ${it.active?.profile}") }
             loadSessions(client, false)
             if (mutable.value.sessionId.isNotBlank()) resumeDashboard(client)
@@ -384,6 +415,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         try {
             persist()
         } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
             clearPending()
             mutable.value = before
             throw IllegalStateException("无法保存提交记录，消息未发送", failure)
@@ -451,7 +483,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         if (state.busy || !state.pending || state.active?.protocol != ConnectionProtocol.API_SERVER) return
         clearPending()
         change { it.copy(sentPrompt = null, pending = false, runStatus = "", status = "已解除锁定，未重新发送") }
-        runCatching { persist() }.onFailure { change { it.copy(error = "解除锁定的状态无法保存") } }
+        runCatching { persistNow() }.onFailure { change { it.copy(error = "解除锁定的状态无法保存") } }
     }
 
     private suspend fun stopObserver() { streamApi?.close(); observer?.cancelAndJoin(); observer = null; streamApi = null }
@@ -638,7 +670,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     fun confirmDashboardOutcome() {
         if (mutable.value.active?.protocol != ConnectionProtocol.DASHBOARD || mutable.value.runStatus != "unknown") return
         clearPending()
-        change { it.copy(sentPrompt = null, pending = false, runStatus = "") }; persist()
+        change { it.copy(sentPrompt = null, pending = false, runStatus = "") }; persistNow()
     }
     fun stop() = action { client ->
         require("run_stop" in mutable.value.features) { "服务不支持停止" }
@@ -682,7 +714,10 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                         if (model.isNotBlank()) list.add(RemoteRow(model, model, provider))
                     }
                 }
-                change { it.copy(models = list) }
+                val provider = result.optString("provider")
+                val model = result.optString("model")
+                if (model.isNotBlank() && provider.isNotBlank()) list.add(RemoteRow(model, model, provider))
+                change { it.copy(models = list.distinctBy { row -> row.body to row.id }) }
             }
         }
     }
@@ -739,7 +774,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                     current.advance(status.phase, status.detail).appendLog("${status.phase.label} · ${status.detail}")
                 LocalPhase.Starting -> current.copy(runtimeVersion = runCatching { engine.installedVersion() }.getOrDefault(""))
                     .advance(LocalPhase.Starting, status.detail.ifBlank { "启动网关" })
-                LocalPhase.Running -> current.copy(apiOnly = engine.apiOnly()).let { running ->
+                LocalPhase.Running -> current.copy(apiOnly = engine.apiOnly(), runtimeVersion = engine.installedVersion()).let { running ->
                     running.advance(LocalPhase.Running, if (running.apiOnly) "API 兼容模式，仅提供本机 API，不运行定时调度和消息平台"
                     else status.detail.ifBlank { "就绪" })
                 }
@@ -779,7 +814,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         if (mutable.value.local.busy) return
         val env = mutable.value.active ?: return
         if (!env.local) return
-        if (!runCatching { engine.isInstalled() }.getOrDefault(false)) {
+        if (!runCatching { engine.isInstalled() || engine.needsUpgrade() }.getOrDefault(false)) {
             localStatus { it.copy(phase = LocalPhase.NotInstalled, detail = "尚未安装本机运行时") }
             return
         }
@@ -820,24 +855,66 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         HermesRuntimeService.restart(getApplication(), token)
     }
 
-    /** 配置模型提供商：写入 guest 配置，key 不落日志；失败必须显示在连接页。 */
-    fun localConfigureModel(provider: String, model: String, providerKey: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val env = mutable.value.active ?: error("请先选择本机环境")
-                require(env.local) { "当前环境不是本机环境" }
-                require(runCatching { engine.isInstalled() }.getOrDefault(false)) { "本机运行时尚未安装，请先安装并启动" }
-                require(provider.isNotBlank() && model.isNotBlank() && providerKey.isNotBlank()) { "请填写 Provider、模型名和 API Key" }
-                engine.writeGuestConfig(store.token(env.id), provider, model, providerKey)
-                change { it.copy(error = null) }
-                localStatus { it.appendLog("已写入模型配置：$provider / $model（重启本机网关后生效）") }
-            } catch (t: Throwable) {
-                // 没有可用网关/运行时或写入失败时也必须可见，并捕获 JVM Error。
-                val reason = "模型配置写入失败：${t.message ?: t.javaClass.simpleName}"
-                change { it.copy(error = reason) }
-                localStatus { it.appendLog(reason) }
-            }
+    fun dashboardSettings(kind: String, row: SettingRow? = null, values: Map<String, String> = emptyMap()) = action { client ->
+        val state = mutable.value
+        val dashboard = client.dashboard ?: error("请先选择 Dashboard")
+        require(state.connected) { "请先连接 Dashboard" }
+        if (row != null) {
+            require(state.settingsKind == kind && row in state.settingsRows && row.action.isNotEmpty())
+            val epoch = generation
+            withContext(Dispatchers.IO) { DashboardSettings.update(dashboard, client.environment.profile, kind, row, values) }
+            checkCurrent(epoch)
+            change { it.copy(settingsKind = "", settingsRows = emptyList()) }
         }
+        val data = request(client, "GET", DashboardSettings.paths.getValue(kind))
+        val rows = DashboardSettings.rows(kind, data)
+        change { it.copy(settingsKind = kind, settingsRows = rows) }
+    }
+
+    fun readDashboardModels() = action { client ->
+        require(client.dashboard != null && mutable.value.connected) { "请先连接 Dashboard" }
+        val models = DashboardModels.parse(request(client, "GET", DashboardModels.PATH))
+        change { it.copy(localModels = models, modelNotice = "已读取当前 Profile 的第三方接口") }
+    }
+
+    fun refreshLocalModels() {
+        if (mutable.value.active?.local != true) return
+        val epoch = generation
+        viewModelScope.launch {
+            val saved = runCatching { withContext(Dispatchers.IO) { engine.models() } }
+            if (generation == epoch) saved.onSuccess { models -> change { it.copy(localModels = models) } }
+                .onFailure { change { it.copy(error = "无法读取本机 Hermes 配置") } }
+        }
+    }
+
+    fun saveModel(row: ModelEndpoint, key: String, delete: Boolean = false) = action { client ->
+        val state = mutable.value
+        val dashboard = client.dashboard
+        if (dashboard != null) {
+            require(state.connected && state.taskSettled) { "请连接 Dashboard 并结束当前任务" }
+            val epoch = generation
+            val updated = withContext(Dispatchers.IO) { DashboardModels.save(dashboard, row, key, delete) }
+            checkCurrent(epoch)
+            change { it.copy(localModels = updated, selectedModel = updated.model, selectedProvider = updated.provider,
+                models = emptyList(), modelNotice = "Dashboard 已确认保存，请用新会话验证模型") }
+            persist()
+            return@action
+        }
+        val env = state.active ?: error("请选择本机环境")
+        require(env.local && !state.local.busy && state.taskSettled) { "请先结束当前任务并等待本机服务就绪" }
+        val epoch = generation
+        val models = withContext(Dispatchers.IO) { engine.saveModel(store.token(env.id), row, key, delete) }
+        checkCurrent(epoch)
+        // A previous per-run override must not mask the new Hermes default.
+        change { it.copy(localModels = models, selectedModel = "", selectedProvider = "", models = emptyList(),
+            modelNotice = if (delete) "已移除提供商及其密钥" else "已写入 Hermes 默认模型 · ${models.model}") }
+        persist()
+        if (state.local.phase == LocalPhase.Running) localRestart() else localStart()
+    }
+
+    fun useDefaultModel() = action {
+        change { it.copy(selectedProvider = "", selectedModel = "") }
+        persist()
     }
 
     override fun onCleared() {

@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.IBinder
 
 /**
@@ -137,18 +136,12 @@ class HermesRuntimeService : Service() {
 
     private fun notification(text: String): Notification {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= 26) {
-            manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Hermes 本机运行", NotificationManager.IMPORTANCE_LOW),
-            )
-        }
+        manager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "Hermes 本机运行", NotificationManager.IMPORTANCE_LOW))
         val openApp = PendingIntent.getActivity(
-            this, 0,
-            packageManager.getLaunchIntentForPackage(packageName),
+            this, 0, packageManager.getLaunchIntentForPackage(packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL_ID)
-        else @Suppress("DEPRECATION") Notification.Builder(this)
+        val builder = Notification.Builder(this, CHANNEL_ID)
         return builder
             .setContentTitle("小星 · Hermes 本机")
             .setContentText(text)

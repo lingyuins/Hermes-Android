@@ -22,6 +22,10 @@ class LocalRuntimeEngine(private val context: Context) {
     fun isInstalled(): Boolean = !transaction.interrupted && layout.installedMarker().isFile && layout.rootfs.isDirectory &&
         installedVersion() == TermuxRuntime.VERSION && TermuxRuntime.ready(layout.rootfs)
 
+    fun needsUpgrade() = !transaction.interrupted && installedVersion() == TermuxRuntime.LEGACY_VERSION
+
+    private fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
+
     fun apiOnly(): Boolean = File(layout.home, ".xiaoxing-api-only").isFile
 
     fun installedVersion(): String =
@@ -58,6 +62,10 @@ class LocalRuntimeEngine(private val context: Context) {
     }
 
     private fun installTermux(token: String, report: (LocalPhase, String) -> Unit) {
+        if (needsUpgrade()) {
+            report(LocalPhase.Verifying, "正在升级旧运行时并自检")
+            runCatching { upgrade() }.onFailure { report(LocalPhase.Verifying, "旧运行时未通过自检，重新安装") }
+        }
         if (isInstalled()) {
             configure(token)
             report(LocalPhase.WaitingModel, "已安装 ${TermuxRuntime.VERSION}")
@@ -92,6 +100,7 @@ class LocalRuntimeEngine(private val context: Context) {
             val script = context.assets.open("termux-hermes.sh").bufferedReader().use { it.readText() }
             val gateway = context.assets.open("termux-gateway.py").bufferedReader().use { it.readText() }
             TermuxRuntime.prepare(candidate, script, gateway)
+            TermuxRuntime.installModelSdk(candidate) { context.assets.open(it) }
             report(LocalPhase.InstallingHermes, "自检 Bash、Python 和 Hermes API Server")
             TermuxRuntime.probe(layout, candidate)
             TermuxRuntime.relocate(candidate, layout.rootfs)
@@ -105,7 +114,11 @@ class LocalRuntimeEngine(private val context: Context) {
         }
     }
 
-    /** 持久缓存目录：下载的归档按文件名存放，命中（存在且 SHA-256 匹配）则复用。 */
+    private fun upgrade() = TermuxRuntime.upgrade(layout, asset("termux-hermes.sh"), asset("termux-gateway.py")) {
+        TermuxRuntime.installModelSdk(layout.rootfs) { context.assets.open(it) }
+        TermuxRuntime.probe(layout, layout.rootfs)
+    }
+
     private fun cache(): File = File(layout.root, "cache").apply { mkdirs() }
 
     /**
@@ -142,13 +155,24 @@ class LocalRuntimeEngine(private val context: Context) {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    fun writeGuestConfig(token: String, provider: String = "", model: String = "", providerKey: String = "") = withLock {
+    fun models() = withLock { LocalModels.read(layout.home) }
+
+    fun saveModel(token: String, row: ModelEndpoint, key: String, delete: Boolean): LocalModels = withLock {
         transaction.recover()
-        configure(token, provider = provider, model = model, providerKey = providerKey)
+        check(isInstalled()) { "请先安装本机运行时" }
+        if (row.url.isBlank()) {
+            require(!delete && row.model.isNotBlank() && row.name.isNotBlank()) { "请输入提供商和模型 ID" }
+            require(key.isNotBlank() || HermesInstaller.configuredProvider(row.name, File(layout.home, ".env").readText())) {
+                "首次配置此提供商时需要 API Key"
+            }
+            configure(token, provider = row.name, model = row.model, providerKey = key)
+        } else configure(token, edit = { LocalModels.update(it, row, key, delete) })
+        LocalModels.read(layout.home)
     }
 
     private fun configure(token: String, candidate: File? = null,
-                          provider: String = "", model: String = "", providerKey: String = "", verify: () -> Unit = {}) {
+                          provider: String = "", model: String = "", providerKey: String = "",
+                          edit: (File) -> Unit = {}, verify: () -> Unit = {}) {
         val config = File(layout.root, "config.staging")
         removeTree(config)
         check(config.mkdir())
@@ -163,14 +187,24 @@ class LocalRuntimeEngine(private val context: Context) {
                 initialSchemaVersion = TermuxRuntime.CONFIG_SCHEMA,
                 download = {},
             )
+            edit(config)
             transaction.activate(candidate, config, verify)
         } finally { removeTree(config) }
     }
 
     /** 启动网关：前台服务调用；阻塞直到健康检查通过或失败。 */
     fun startGateway(token: String, report: (String) -> Unit): Process {
-        check(isInstalled()) { throw GatewayEndpoint.NotInstalled() }
         if (GatewayEndpoint.portListening()) throw RuntimeProcessOwnership.PortInUse(GatewayEndpoint.PORT)
+        withLock {
+            transaction.recover()
+            if (needsUpgrade()) {
+                report("升级本机启动脚本并自检")
+                upgrade()
+            }
+            check(isInstalled()) { throw GatewayEndpoint.NotInstalled() }
+            // Hermes loads .env with override=True. Keep it in sync with the launch credential.
+            configure(token)
+        }
         report("启动 Termux 原生网关")
         val builder = TermuxRuntime.command(layout, layout.rootfs, token).redirectErrorStream(true)
         val log = File(layout.logs, "gateway.log")
@@ -247,11 +281,13 @@ class LocalRuntimeEngine(private val context: Context) {
         }
     }
 
-    private fun <T> withLock(block: () -> T): T {
+    private companion object { val fileMutex = Any() }
+
+    private fun <T> withLock(block: () -> T): T = synchronized(fileMutex) {
         layout.root.mkdirs()
         val channel = java.io.RandomAccessFile(layout.lock, "rw").channel
         val lock: FileLock = try { channel.lock() } catch (e: Exception) { channel.close(); throw e }
-        return try {
+        try {
             block()
         } finally {
             lock.release(); channel.close()

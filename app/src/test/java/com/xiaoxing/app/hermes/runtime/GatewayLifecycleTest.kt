@@ -71,6 +71,19 @@ class GatewayLifecycleTest {
         assertEquals(runningReports + 1, statuses.count { it.phase == LocalPhase.Running })
     }
 
+    @Test fun changedTokenReplacesTheRunningProcessExactlyOnce() {
+        val engine = FakeEngine()
+        val lifecycle = newLifecycle(engine)
+        assertTrue(lifecycle.start(token).get(5, TimeUnit.SECONDS))
+        val original = engine.processes.single()
+        assertTrue(lifecycle.start(token.reversed()).get(5, TimeUnit.SECONDS))
+        assertFalse(original.isAlive)
+        assertTrue(lifecycle.start(token.reversed()).get(5, TimeUnit.SECONDS))
+        assertEquals(2, engine.startCount)
+        assertTrue(engine.processes.last().isAlive)
+        assertEquals(LocalPhase.Running, statuses.last().phase)
+    }
+
     @Test
     fun healthFailureTerminatesWaitsAndAllowsRetry() {
         val engine = FakeEngine().apply { healthy = false }

@@ -4,7 +4,6 @@ import org.apache.commons.compress.archivers.ar.ArArchiveInputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
-import org.apache.commons.compress.utils.IOUtils
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -58,7 +57,7 @@ object ArchiveSupport {
                     entry.isFile -> {
                         require(entry.size <= MAX_ENTRY_BYTES) { "archive entry too large: ${entry.name}" }
                         target.parentFile?.mkdirs()
-                        FileOutputStream(target).use { IOUtils.copy(tar, it) }
+                        FileOutputStream(target).use { tar.copyTo(it) }
                         if (entry.mode and 0b001_001_001 != 0) target.setExecutable(true, true)
                     }
                 }

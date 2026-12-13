@@ -20,6 +20,32 @@ import kotlin.concurrent.thread
 
 class DashboardClientTest {
 
+    @Test fun thirdPartyChangesAreScopedAndDoNotReuseTheGatewayToken() {
+        MockWebServer().use { server ->
+            val client = DashboardClient(server.url("/root").toString(), token = "gateway-test", profile = "work")
+            val row = com.xiaoxing.app.hermes.runtime.ModelEndpoint("demo", "team/chat", "https://example.com/v1")
+            val response = """{"ok":true,"current":{"provider":"xiaoxing-demo","model":"team/chat"},"endpoints":[{"id":"xiaoxing-demo","model":"team/chat","base_url":"https://example.com/v1","is_current":true}]}"""
+            server.enqueue(MockResponse().setBody("""{"endpoints":[],"current":{}}"""))
+            server.enqueue(MockResponse().setBody(response))
+            val models = DashboardModels.save(client, row, "provider-test", false)
+            assertEquals(row.slug, models.provider)
+            assertEquals(row, models.endpoints.single())
+            assertEquals("work", server.takeRequest().requestUrl?.queryParameter("profile"))
+            val write = server.takeRequest()
+            assertEquals("/root/api/providers/custom-endpoints?profile=work", write.path)
+            val body = JSONObject(write.body.readUtf8())
+            assertEquals("provider-test", body.getString("api_key"))
+            assertTrue(body.getBoolean("make_default"))
+            assertEquals("Bearer gateway-test", write.getHeader("Authorization"))
+            server.enqueue(MockResponse().setBody(response))
+            assertThrows(IllegalArgumentException::class.java) {
+                DashboardModels.save(client, row.copy(url = "https://new.invalid/v1"), "", false)
+            }
+            assertEquals(3, server.requestCount)
+            client.close()
+        }
+    }
+
     @Test
     fun passwordLoginPersistsOnlySessionCookiesAndConnectsWithTicket() {
         MockWebServer().use { server ->

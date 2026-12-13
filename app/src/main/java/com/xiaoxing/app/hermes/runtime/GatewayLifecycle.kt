@@ -60,6 +60,8 @@ class GatewayLifecycle(
     private var ticks = 0
     private var misses = 0
     private var runningGeneration = -1L
+    // Only the serial executor reads this fingerprint. Never retain the credential itself.
+    private var runningIdentity: ByteArray? = null
 
     init {
         executor.scheduleWithFixedDelay({ monitor() }, monitorMs, monitorMs, TimeUnit.MILLISECONDS)
@@ -201,13 +203,19 @@ class GatewayLifecycle(
             return false
         }
 
+        val identity = java.security.MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
         val current = owned
         if (current != null && alive(current)) {
-            // 重复 START：不重复创建进程，只报告已验证存活的 Running。
-            emit(GatewayStatus(LocalPhase.Running, "已在运行", running = true))
-            return true
-        }
-        if (current != null) {
+            if (java.security.MessageDigest.isEqual(identity, runningIdentity)) {
+                emit(GatewayStatus(LocalPhase.Running, "已在运行", running = true))
+                return true
+            }
+            // A different credential must be loaded by a new process before reporting readiness.
+            if (!stopBlocking(publishStopped = false)) {
+                emit(GatewayStatus(LocalPhase.Failed, error = "原网关未停止，无法更新凭据"))
+                return false
+            }
+        } else if (current != null) {
             owned = null
             terminate(current)
         }
@@ -242,6 +250,7 @@ class GatewayLifecycle(
             Health.Healthy -> {
                 ticks = 0
                 misses = 0
+                runningIdentity = identity
                 runningGeneration = generation
                 emit(GatewayStatus(LocalPhase.Running, "就绪", running = true))
                 true

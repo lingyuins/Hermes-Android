@@ -151,7 +151,7 @@ private fun lunarDate(date: LocalDate): LunarDate {
 }
 
 @Composable
-internal fun TodayPage(notes: List<Note>, add: () -> Unit, toggle: (Note) -> Unit, open: (Note) -> Unit,
+internal fun TodayPage(notes: List<Note>, add: (String) -> Unit, toggle: (Note) -> Unit, open: (Note) -> Unit,
                        route: (String) -> Unit, ask: (String) -> Unit) {
     val time by produceState(LocalDateTime.now()) {
         while (true) { value = LocalDateTime.now(); delay(30_000) }
@@ -160,7 +160,8 @@ internal fun TodayPage(notes: List<Note>, add: () -> Unit, toggle: (Note) -> Uni
     var index by rememberSaveable(today) { mutableIntStateOf(today.dayOfWeek.value - 1) }
     val week = remember(today) { calendarWeek(today).map { it to lunarDate(it) } }
     val (day, lunar) = week[index]
-    val tasks = remember(notes) { notes.filter { it.kind == NoteKind.TASK } }
+    var all by rememberSaveable { mutableStateOf(false) }
+    val tasks = remember(notes, day, all) { com.xiaoxing.app.data.tasksOn(notes, day, all) }
     val done = tasks.count { it.done }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { HomeTitle("Today", Icons.Outlined.Tune, "管理定时任务") { route("jobs") } }
@@ -175,9 +176,10 @@ internal fun TodayPage(notes: List<Note>, add: () -> Unit, toggle: (Note) -> Uni
             Row(Modifier.fillMaxWidth().background(paper().copy(.66f), RoundedCornerShape(28.dp))
                 .padding(horizontal = 16.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Checklist, null, tint = ink())
-                Text(if (tasks.isEmpty()) "今天还没有安排" else "本机待办 · 已完成 $done / ${tasks.size}",
+                Text((if (all) "全部" else shortDate(day)) + " · 已完成 $done / ${tasks.size}",
                     Modifier.weight(1f).padding(horizontal = 8.dp), fontSize = 14.sp, color = ink())
-                Text("添加", Modifier.clip(CircleShape).background(Color(0xff009cde)).clickable(onClick = add)
+                Text(if (all) "按日" else "全部", Modifier.clickable { all = !all }.padding(8.dp), color = accent())
+                Text("添加", Modifier.clip(CircleShape).background(Color(0xff009cde)).clickable { add(day.toString()) }
                     .padding(horizontal = 13.dp, vertical = 7.dp), fontSize = 14.sp, color = Color.White)
             }
         }
@@ -198,7 +200,7 @@ internal fun TodayPage(notes: List<Note>, add: () -> Unit, toggle: (Note) -> Uni
                             Column(Modifier.width(width).clip(shape)
                                 .background(if (active) Color(0x3339c6ad) else paper().copy(.75f))
                                 .border(1.dp, if (active) Color(0xff58beaf) else ink().copy(.05f), shape)
-                                .selectable(active) { index = position }.padding(vertical = 7.dp),
+                                .selectable(active) { index = position; all = false }.padding(vertical = 7.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text("周${"一二三四五六日"[position]}", color = if (active) highlight else muted(), fontSize = 11.sp, lineHeight = 17.sp)
                                 Text("${date.monthValue}/${date.dayOfMonth}", fontWeight = FontWeight.SemiBold,
@@ -220,13 +222,16 @@ internal fun TodayPage(notes: List<Note>, add: () -> Unit, toggle: (Note) -> Uni
                 }
             }
         }
+        if (!all && notes.any { it.kind == NoteKind.TASK && it.dueDate.isBlank() }) item {
+            ActionLabel("查看未设置日期的旧待办和全部安排", Modifier.fillMaxWidth()) { all = true }
+        }
         items(tasks, key = { it.id }) { note ->
             Row(Modifier.fillMaxWidth().clip(card).background(paper().copy(.78f)).clickable { open(note) }
                 .padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(if (note.done) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
                     if (note.done) "标记待完成" else "标记完成", Modifier.size(48.dp).clip(CircleShape)
                         .clickable { toggle(note) }.padding(12.dp), tint = accent())
-                Text(note.title, Modifier.weight(1f), color = if (note.done) muted() else ink(), fontSize = 16.sp)
+                Text(if (all) "${note.dueDate.ifBlank { "未安排" }} · ${note.title}" else note.title, Modifier.weight(1f), color = if (note.done) muted() else ink(), fontSize = 16.sp)
                 Icon(Icons.Outlined.ChevronRight, null, tint = muted())
             }
         }

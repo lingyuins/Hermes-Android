@@ -86,6 +86,12 @@ object HermesInstaller {
         add(ProviderSpec("actual", "ACTUAL_API_KEY"), "actual-computer")
     }
 
+    val builtinProviders: List<String> get() = PROVIDERS.values.map { it.id }.distinct()
+    internal fun configuredProvider(provider: String, env: String): Boolean {
+        val key = resolveProvider(provider)?.apiKeyEnv ?: return false
+        return Dotenv.has(env, key)
+    }
+
     fun install(
         rootfs: File,
         hermesHome: File,
@@ -172,7 +178,7 @@ object HermesInstaller {
         }
     }
 
-    private fun validateSecret(label: String, value: String) {
+    internal fun validateSecret(label: String, value: String) {
         if (value.isEmpty()) return
         if (!SECRET_VALUE.matches(value)) {
             throw IllegalArgumentException("$label 含有不允许的字符")
@@ -183,6 +189,7 @@ object HermesInstaller {
     private fun buildConfig(existing: String, provider: ProviderSpec?, model: String): String {
         var text = existing
         if (provider != null) {
+            text = Yaml.clearRoute(text)
             text = Yaml.set(text, listOf("model", "provider"), yamlString(provider.id))
             text = Yaml.set(text, listOf("model", "base_url"), yamlString(provider.baseUrl))
             text = Yaml.set(text, listOf("model", "api_mode"), yamlString(provider.apiMode))
@@ -212,10 +219,10 @@ object HermesInstaller {
         return text
     }
 
-    private fun yamlString(value: String): String =
+    internal fun yamlString(value: String): String =
         "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
-    private fun writeAtomic(file: File, content: String) {
+    internal fun writeAtomic(file: File, content: String) {
         val dir = file.absoluteFile.parentFile
         check(dir != null && (dir.isDirectory || dir.mkdirs())) { "cannot create ${dir?.path}" }
         val temp = File.createTempFile(".${file.name}.", ".tmp", dir)
@@ -280,7 +287,46 @@ object HermesInstaller {
     }
 
     /** 最小 YAML 映射合并器：只按 2 空格缩进更新指定路径，不重排或删除其他行。 */
-    private object Yaml {
+    internal object Yaml {
+        fun remove(text: String, vararg path: String): String {
+            val lines = mutableLines(text)
+            var start = 0
+            var end = lines.size
+            for ((depth, key) in path.withIndex()) {
+                val indent = depth * INDENT_WIDTH
+                val i = findKey(lines, start, end, indent, key)
+                if (i < 0) return text
+                start = i + 1
+                end = blockEnd(lines, start, end, indent)
+                if (depth == path.lastIndex) {
+                    while (end > start && (lines[end - 1].isBlank() || lines[end - 1].trimStart().startsWith("#"))) end--
+                    lines.subList(i, end).clear()
+                }
+            }
+            return joinLines(lines)
+        }
+
+        fun removeEmptySection(text: String, parent: String): String {
+            val lines = mutableLines(text)
+            val index = findKey(lines, 0, lines.size, 0, parent)
+            if (index < 0) return text
+            val body = lines.subList(index + 1, blockEnd(lines, index + 1, lines.size, 0))
+            return if (body.all { it.isBlank() || it.trimStart().startsWith("#") }) remove(text, parent) else text
+        }
+
+        fun children(text: String, parent: String): List<String> {
+            val lines = mutableLines(text)
+            val index = findKey(lines, 0, lines.size, 0, parent)
+            if (index < 0) return emptyList()
+            return lines.subList(index + 1, blockEnd(lines, index + 1, lines.size, 0))
+                .filter { indentOf(it) == INDENT_WIDTH && !it.trimStart().startsWith("#") }
+                .map { it.trim().substringBefore(':') }
+        }
+
+        fun clearRoute(text: String): String =
+            listOf("api_key", "key_env", "api_key_env", "base_url", "api_mode", "key_cmd")
+                .fold(text) { result, key -> remove(result, "model", key) }
+
         fun set(text: String, path: List<String>, value: String): String {
             val lines = mutableLines(text)
             setIn(lines, 0, lines.size, -1, path, value)
@@ -331,11 +377,21 @@ object HermesInstaller {
             if (found >= 0) {
                 val after = lines[found].substringAfter(':', "").trim()
                 if (after.isNotEmpty() && !after.startsWith("#")) {
-                    // `model: ""` 这类标量哨兵要升级为映射。
+                    require(after in listOf("{}", "\"\"", "''", "null", "~") ||
+                        (path.first() == "model" && !after.startsWith("{") && !after.startsWith("["))) {
+                        "配置包含无法安全合并的行内映射，请保留原配置并使用多行格式"
+                    }
                     lines[found] = " ".repeat(indent) + path.first() + ":"
                 }
                 childStart = found + 1
                 childEnd = blockEnd(lines, childStart, end, indent)
+                lines.subList(childStart, childEnd).firstOrNull {
+                    it.isNotBlank() && !it.trimStart().startsWith("#")
+                }?.let {
+                    require(indentOf(it) == indent + INDENT_WIDTH) {
+                        "配置缩进不兼容，请先将模型和提供商配置改为每层两个空格"
+                    }
+                }
             } else {
                 val insertAt = blockEnd(lines, start, end, parentIndent)
                 lines.add(insertAt, " ".repeat(indent) + path.first() + ":")
@@ -403,24 +459,23 @@ object HermesInstaller {
     }
 
     /** 最小 dotenv 更新器：保留注释与其他变量，只替换同名键的值。 */
-    private object Dotenv {
+    internal object Dotenv {
+        private fun assignment(key: String) = Regex("""^\s*(?:export\s+)?${Regex.escape(key)}\s*=""")
+        fun has(text: String, key: String) = text.lineSequence().lastOrNull { assignment(key).containsMatchIn(it) }
+            ?.substringAfter('=')?.trim()?.isNotEmpty() == true
+
+        fun remove(text: String, key: String): String =
+            text.lineSequence().filterNot { assignment(key).containsMatchIn(it) }.joinToString("\n")
+
         fun set(text: String, key: String, value: String): String {
-            val lines = text.trimEnd('\n', '\r').let {
-                if (it.isEmpty()) mutableListOf() else it.split("\n").toMutableList()
+            val lines = text.trimEnd('\n', '\r').lines().filterNot { text.isBlank() }.toMutableList()
+            val prefix = assignment(key)
+            val first = lines.indexOfFirst { prefix.containsMatchIn(it) }
+            if (first < 0) lines.add("$key=$value") else {
+                lines[first] = (if (lines[first].trimStart().startsWith("export ")) "export " else "") + "$key=$value"
+                for (i in lines.lastIndex downTo first + 1) if (prefix.containsMatchIn(lines[i])) lines.removeAt(i)
             }
-            val plain = "$key="
-            val exported = "export $key="
-            var replaced = false
-            for (i in lines.indices) {
-                val trimmed = lines[i].trim()
-                if (trimmed.startsWith("$key=") || trimmed.startsWith("export $key=")) {
-                    lines[i] = if (trimmed.startsWith("export ")) "$exported$value" else "$plain$value"
-                    replaced = true
-                    break
-                }
-            }
-            if (!replaced) lines.add("$key=$value")
-            return (lines.joinToString("\n").trimEnd() + "\n").takeIf { lines.isNotEmpty() } ?: ""
+            return lines.joinToString("\n", postfix = "\n")
         }
     }
 }

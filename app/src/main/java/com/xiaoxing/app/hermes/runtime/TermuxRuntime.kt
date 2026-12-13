@@ -8,7 +8,8 @@ import java.util.concurrent.TimeUnit
 /** The two immutable aarch64 packages are extracted under our own UID. No external Termux install. */
 object TermuxRuntime {
     const val CONFIG_SCHEMA = 56 // hermes_cli/config_defaults.py in the pinned canary
-    const val VERSION = "hermes-0.23.6-canary.20261204T064749Z-termux-arm64-r1"
+    const val LEGACY_VERSION = "hermes-0.23.6-canary.20261204T064749Z-termux-arm64-r1"
+    const val VERSION = "hermes-0.23.6-canary.20261204T064749Z-termux-arm64-r2"
     private const val USR = "data/data/com.termux/files/usr"
     private const val ROOT = "$USR/lib/hermes-agent"
     private const val PYTHON = "$ROOT/tools/python/$USR"
@@ -35,18 +36,77 @@ object TermuxRuntime {
         check(size == pkg.bytes && hash == pkg.sha256) { "${pkg.file} 完整性检查失败" }
     }
 
-    fun ready(dir: File): Boolean = File(dir, "$USR/bin/hermes").canExecute() &&
-        File(dir, "$USR/bin/xiaoxing-gateway.py").isFile &&
-        File(dir, "$USR/bin/bash").canExecute() && File(dir, "$ROOT/venv/bin/python").canExecute() &&
-        File(dir, "$ROOT/app/hermes_cli/main.py").isFile
+    // The canary disables lazy installs on Android. Its venv already contains the other
+    // dependencies, but neither the Anthropic SDK nor docstring-parser.
+    internal fun installModelSdk(dir: File, open: (String) -> InputStream) {
+        val wheels = listOf(
+            Package("anthropic-0.125.0-py3-none-any.whl", "", 1184067,
+                "3486013602eca76d8b12540764e53654f02cf4951110bca86cf06e67428a9f21"),
+            Package("docstring_parser-0.18.0-py3-none-any.whl", "", 22484,
+                "b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b"),
+        )
+        val destination = File(dir, "$ROOT/xiaoxing-sdk")
+        if (destination.exists()) check(destination.deleteRecursively())
+        check(destination.mkdirs())
+        for (wheel in wheels) {
+            val bytes = open("model-sdk/${wheel.file}").use { it.readBytes() }
+            verify(wheel, bytes.inputStream())
+            java.util.zip.ZipInputStream(bytes.inputStream()).use { archive ->
+                while (true) {
+                    val entry = archive.nextEntry ?: break
+                    if (entry.isDirectory) continue
+                    val file = File(destination, entry.name)
+                    check(file.canonicalFile.toPath().startsWith(destination.canonicalFile.toPath()))
+                    file.parentFile!!.mkdirs()
+                    file.outputStream().use { archive.copyTo(it) }
+                }
+            }
+        }
+    }
+
+    private fun validPython(dir: File): Boolean {
+        val python = File(dir, "$ROOT/venv/bin/python")
+        val bundled = File(dir, "$PYTHON/bin/python3.14")
+        return runCatching {
+            bundled.isFile && python.canExecute() &&
+                bundled.canonicalFile.toPath().startsWith(dir.canonicalFile.toPath()) &&
+                Files.isSameFile(python.toPath(), bundled.toPath())
+        }.getOrDefault(false)
+    }
+
+    fun ready(dir: File): Boolean = runCatching {
+        val launcher = File(dir, "$USR/bin/hermes")
+        launcher.isFile && launcher.canExecute() && launcher.length() in 1..65536L &&
+            '\r' !in launcher.readText() && File(dir, "$USR/bin/xiaoxing-gateway.py").isFile &&
+            File(dir, "$USR/bin/bash").canExecute() && validPython(dir) &&
+            File(dir, "$ROOT/app/hermes_cli/main.py").isFile
+    }.getOrDefault(false)
+
+    // r1 and r2 share the same packages. Replace the app-owned entry points atomically,
+    // then commit the marker last. An interrupted upgrade can be retried without a download.
+    fun upgrade(layout: LocalRuntimeLayout, script: String, gateway: String, probe: () -> Unit) {
+        val dir = layout.rootfs
+        check(layout.installedMarker().readText().trim() == LEGACY_VERSION && validPython(dir)) {
+            "旧运行时 Python 校验失败，请重新安装"
+        }
+        fun replace(dest: File, content: String, executable: Boolean = false) {
+            val tmp = File.createTempFile("upgrade-", ".tmp", dest.parentFile)
+            try {
+                tmp.writeText(content.replace("\r\n", "\n"))
+                if (executable) check(tmp.setExecutable(true, true))
+                Files.move(tmp.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally { tmp.delete() }
+        }
+        replace(File(dir, "$USR/bin/hermes"), script, true)
+        replace(File(dir, "$USR/bin/xiaoxing-gateway.py"), gateway)
+        check(ready(dir)) { "旧运行时不完整，请重新安装" }
+        probe()
+        replace(layout.installedMarker(), VERSION)
+    }
 
     fun prepare(dir: File, script: String, gateway: String) {
-        val python = File(dir, "$ROOT/venv/bin/python")
-        val bundledPython = File(dir, "$PYTHON/bin/python3.14")
-        check(
-            bundledPython.isFile && python.canExecute() &&
-                Files.isSameFile(python.toPath(), bundledPython.toPath())
-        ) { "Termux Python 路径无效" }
+        check(validPython(dir)) { "Termux Python 路径无效" }
         val bin = File(dir, "$USR/bin")
         File(bin, "xiaoxing-gateway.py").writeText(gateway)
         File(bin, "hermes").apply {

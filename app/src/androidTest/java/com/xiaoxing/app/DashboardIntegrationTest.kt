@@ -34,6 +34,25 @@ class DashboardIntegrationTest {
     }
     private fun idle(vm: HermesViewModel) = await { !vm.state.value.busy }
 
+    @Test fun missingDefaultStillAllowsSelectingAnAccessibleProfile() {
+        DashboardFixture().use { peer ->
+            peer.workOnly = true
+            val vm = main { HermesViewModel(instrumentation.targetContext.applicationContext as Application) }
+            main { vm.saveEnvironment(null, "work-only", peer.url, "test-token", false, ConnectionProtocol.DASHBOARD) }
+            val id = vm.state.value.active!!.id
+            try {
+                main { vm.connect() }
+                idle(vm)
+                assertFalse(vm.state.value.connected)
+                assertEquals(listOf("work"), vm.state.value.profiles)
+                main { vm.switchProfile("work") }
+                idle(vm)
+                assertTrue(vm.state.value.error.orEmpty(), vm.state.value.connected)
+                assertEquals("work", vm.state.value.active!!.profile)
+            } finally { main { vm.remove(id) } }
+        }
+    }
+
     @Test fun dashboardChatCacheDraftAndProfileIsolation() {
         DashboardFixture().use { peer ->
             val app = instrumentation.targetContext.applicationContext as Application
@@ -150,6 +169,7 @@ private class DashboardFixture : AutoCloseable {
     val admissions = AtomicInteger()
     @Volatile var socket: WebSocket? = null
     @Volatile var complete = false
+    @Volatile var workOnly = false
     @Volatile var paged = false
     @Volatile var blockModels = false
     val modelStarted = CountDownLatch(1)
@@ -187,7 +207,7 @@ private class DashboardFixture : AutoCloseable {
                     }
                 })
                 if (path.endsWith("/api/profiles")) return json(JSONObject().put("profiles", JSONArray()
-                    .put(JSONObject().put("name", "default")).put(JSONObject().put("name", "work"))))
+                    .apply { if (!workOnly) put(JSONObject().put("name", "default")) }.put(JSONObject().put("name", "work"))))
                 if (path.endsWith("/api/auth/ws-ticket")) return json(JSONObject().put("ticket", "fixture-ticket"))
                 if (path.endsWith("/api/sessions")) return json(JSONObject().put("sessions", JSONArray().put(JSONObject().put("id", "stored-default").put("title", "fixture"))))
                 if (path.endsWith("/messages")) {

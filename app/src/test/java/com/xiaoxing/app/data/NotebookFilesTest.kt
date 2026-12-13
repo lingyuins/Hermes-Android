@@ -9,6 +9,20 @@ import org.junit.rules.TemporaryFolder
 class NotebookFilesTest {
     @get:Rule val temp = TemporaryFolder()
     private val note = Note(kind = NoteKind.MEMORY, title = "原笔记")
+    @Test fun datedTasksSurviveRestartAndUndatedTasksRemainAccessible() {
+        val repo = NotebookFiles(temp.root) {
+            """[{"id":"1","kind":"TASK","title":"旧待办","body":"","updated":"yesterday","done":false}]"""
+        }
+        val original = repo.load()
+        val day = java.time.LocalDate.of(2026, 12, 31)
+        val task = Note(kind = NoteKind.TASK, title = "跨年", dueDate = day.toString())
+        repo.save(original + task + note)
+        val restored = NotebookFiles(temp.root) { null }.load()
+        assertEquals(listOf(task), tasksOn(restored, day))
+        assertTrue(tasksOn(restored, day.plusDays(1)).isEmpty())
+        assertEquals(original + task, tasksOn(restored, day, includeAll = true))
+    }
+
     @Test fun unreadableLegacyDataNeverPermitsWrite() {
         val repo = NotebookFiles(temp.root) { "[broken" }
         assertThrows(Exception::class.java) { repo.load() }

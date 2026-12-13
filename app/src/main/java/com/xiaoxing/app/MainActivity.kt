@@ -1,6 +1,7 @@
 package com.xiaoxing.app
 
 import android.content.Intent
+import kotlinx.coroutines.launch
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -143,7 +144,9 @@ private fun AppContent(vm: AppViewModel) {
     fun add(kind: NoteKind) { editing = Note(kind = kind, title = "") }
     fun importText() { picker.launch(arrayOf("text/plain", "text/markdown")) }
     val ime = WindowInsets.isImeVisible
-    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 480
+    val compact = with(androidx.compose.ui.platform.LocalDensity.current) {
+        androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.height.toDp() < 480.dp
+    }
     Box(Modifier.fillMaxSize().then(if (home) Modifier.background(skyBrush()) else Modifier.background(pageColor()))) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .statusBarsPadding().navigationBarsPadding().imePadding()) {
@@ -160,8 +163,9 @@ private fun AppContent(vm: AppViewModel) {
                     editing != null -> Editor(editing!!, saving, { editing = it }, vm::saveEditor, { editing = null })
                     detail != null -> NoteDetail(detail!!, saving, { editing = detail; detail = null }, { vm.delete(detail!!.id) })
                     route == "search" -> SearchPage(notes, { detail = it })
-                    route == "service" -> HermesConnectionPage(hermes)
+                    route == "service" -> HermesConnectionPage(hermes) { route = "model" }
                     route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
+                    route in DashboardSettings.paths -> DashboardSettingsPage(route, hermes) { route = "service" }
                     route == "settings" -> SettingsHome(name, remote, vm, { route = it })
                     route.isNotEmpty() -> SettingsPage(route, vm, remote, notes, { route = it }, { notice = it })
                     tab == Tab.CHAT && (remote.active != null || ready) -> pages.SaveableStateProvider(tab.name) {
@@ -181,7 +185,7 @@ private fun AppContent(vm: AppViewModel) {
                     }
                     !ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("正在打开你的笔记…") }
                     else -> pages.SaveableStateProvider(tab.name) {
-                        if (tab == Tab.TODAY) TodayPage(notes, add = { add(NoteKind.TASK) },
+                        if (tab == Tab.TODAY) TodayPage(notes, add = { editing = Note(kind = NoteKind.TASK, title = "", dueDate = it) },
                             toggle = { vm.save(it.copy(done = !it.done, updated = now())) },
                             open = { detail = it }, route = ::homeRoute, ask = ::prompt)
                         else MemoryPage(notes, showHero, vm::hideHero, add = { add(NoteKind.MEMORY) },
@@ -223,8 +227,11 @@ private fun EmptyCopy(title: String, description: String) {
 @Composable
 private fun DiagnosticsPanel() {
     val context = LocalContext.current
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
-    val text = remember { buildDiagnostics(context) }
+    val clipboard = androidx.compose.ui.platform.LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val text by produceState("正在读取诊断日志…", context) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { buildDiagnostics(context) }
+    }
     Panel {
         Text("诊断日志", fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Caption("已脱敏（token/key 不显示）。长按选择复制，或点下方按钮整体复制后发给开发者。")
@@ -232,7 +239,7 @@ private fun DiagnosticsPanel() {
             Text(text, fontSize = 11.sp, lineHeight = 16.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
         }
         TextButton(text = "复制全部", onClick = {
-            clipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
+            scope.launch { clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(android.content.ClipData.newPlainText("小星诊断", text))) }
         }, modifier = Modifier.fillMaxWidth())
     }
 }
@@ -286,6 +293,15 @@ private fun Editor(note: Note, saving: Boolean, change: (Note) -> Unit, save: ()
             Field(note.title, { if (!saving) change(note.copy(title = it)) }, "标题（必填）")
             Field(note.body, { if (!saving) change(note.copy(body = it)) },
                 if (note.kind == NoteKind.TASK) "时间、备注与准备事项" else "写下更多细节…")
+            if (note.kind == NoteKind.TASK) {
+                val context = LocalContext.current
+                TextButton(text = "安排日期 · ${note.dueDate.ifBlank { "选择日期" }}", enabled = !saving, onClick = {
+                    val d = runCatching { java.time.LocalDate.parse(note.dueDate) }.getOrDefault(java.time.LocalDate.now())
+                    android.app.DatePickerDialog(context, { _, y, m, day ->
+                        change(note.copy(dueDate = java.time.LocalDate.of(y, m + 1, day).toString()))
+                    }, d.year, d.monthValue - 1, d.dayOfMonth).show()
+                })
+            }
             Caption("保存在此设备，不会自动上传。")
         } }
         item { TextButton(text = if (saving) "保存中…" else "保存", enabled = !saving && note.title.isNotBlank(),
@@ -297,7 +313,7 @@ private fun Editor(note: Note, saving: Boolean, change: (Note) -> Unit, save: ()
 private fun NoteDetail(note: Note, saving: Boolean, edit: () -> Unit, delete: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        item { Panel { Text(note.title, fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption(note.updated); SelectionContainer { Text(note.body.ifEmpty { note.title }, lineHeight = 28.sp) } } }
+        item { Panel { Text(note.title, fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption(note.updated); if (note.dueDate.isNotBlank()) Caption("安排日期 · ${note.dueDate}"); SelectionContainer { Text(note.body.ifEmpty { note.title }, lineHeight = 28.sp) } } }
         item { TextButton(text = "编辑", enabled = !saving, onClick = edit, modifier = Modifier.fillMaxWidth()) }
         item { TextButton(text = "删除", onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) }
         if(confirm) item { Panel { Text("确定删除这条内容？此操作无法撤销。"); TextButton(text = "确认删除", enabled = !saving, onClick = delete); TextButton(text = "保留内容", enabled = !saving, onClick = { confirm = false }) } }
@@ -323,7 +339,7 @@ private fun WindowNotice(message: String, dismiss: () -> Unit) {
 
 private fun routeTitle(route: String): String = when(route) {
     "settings" -> "设置"; "account" -> "个人资料"; "subscription" -> "订阅"; "model" -> "模型"
-    "usage" -> "用量"; "apps" -> "连接应用"; "devices" -> "连接设备"; "skills" -> "技能"
+    "memoryService" -> "长期记忆服务"; "usage" -> "用量"; "apps" -> "连接应用"; "devices" -> "连接设备"; "skills" -> "技能"
     "tools" -> "连接聊天工具"; "appearance" -> "外观"; "background" -> "后台优化"
     "shares" -> "分享链接管理"; "about" -> "关于小星"; "support" -> "联系支持"
     "search" -> "搜索"; "service" -> "运行环境"; "jobs" -> "Hermes 定时任务"; "logs" -> "诊断日志"; else -> "设置"
@@ -345,11 +361,7 @@ private fun SettingsPage(route: String, vm: AppViewModel, remote: HermesState, n
             "appearance" -> item { Card { CardListGroup {
                 listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (value, label) -> item { SwitchPreference(title = label, checked = mode == value, onCheckedChange = { vm.setTheme(value) }) } }
             } } }
-            "subscription", "usage" -> item { Panel { EmptyCopy("没有账号计费接口", "Hermes 服务连接不代表订阅或额度服务。当前不提供虚构用量或重置操作。"); TextButton(text = "运行环境", onClick = { open("service") }) } }
-            "apps", "devices", "skills", "tools" -> {
-                item { Panel { EmptyCopy("还没有${routeTitle(route).removePrefix("连接")}", "接入 Hermes 后，这里将显示已授权的连接、状态与管理入口。当前没有建立任何远程连接。"); TextButton(text = "查看服务接入", onClick = { open("service") }) } }
-                if(route == "tools") item { Panel { Text("聊天工具", fontWeight = FontWeight.Bold); Caption("Telegram · QQ\n需要服务端提供绑定与推送能力，当前均未连接。") } }
-            }
+            "subscription" -> item { Panel { EmptyCopy("没有账号计费接口", "Hermes 服务连接不代表订阅或额度服务。当前不提供虚构用量或重置操作。"); TextButton(text = "运行环境", onClick = { open("service") }) } }
             "logs" -> item { DiagnosticsPanel() }
             "background" -> item { Panel {
                 Text("本机网关 · ${remote.local.summary}", fontSize = 20.sp, fontWeight = FontWeight.Bold)

@@ -13,7 +13,7 @@ export HERMES_PYTHON="$root/venv/bin/python"
 export HERMES_PYTHON_SRC_ROOT="$root/app"
 export HERMES_SITE="$root/venv/lib/python3.14/site-packages"
 export HERMES_NODE="$node/bin/node" HERMES_RUNTIME_DIR="$root/tools"
-export PYTHONHOME="$python" PYTHONPATH="$root/app:$HERMES_SITE"
+export PYTHONHOME="$python" PYTHONPATH="$root/app:$HERMES_SITE:$root/xiaoxing-sdk"
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1 HERMES_DISABLE_LAZY_INSTALLS=1
 export PATH="$PREFIX/bin:$root/venv/bin:$root/tools/npm/bin:$node/bin:$ffmpeg/bin:$root/tools/ripgrep:/system/bin"
 export SHELL="$PREFIX/bin/bash"
@@ -23,7 +23,7 @@ if [ "${1-}" = --xiaoxing-check ]; then
     exec "$HERMES_PYTHON" -P -c '
 import os, site, sys, ssl, sqlite3
 site.addsitedir(os.environ["HERMES_SITE"])
-import aiohttp
+import aiohttp, anthropic, docstring_parser, openai
 from hermes_cli.main import main
 from gateway.platforms.api_server import APIServerAdapter
 ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])

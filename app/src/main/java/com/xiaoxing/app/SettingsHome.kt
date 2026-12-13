@@ -64,9 +64,9 @@ internal fun SettingsHome(name: String, remote: HermesState, vm: AppViewModel, o
             SettingsGroup("订阅") {
                 Setting(Icons.Outlined.CreditCard, "订阅", "未接入账号服务") { open("subscription") }
                 DividerLine()
-                Setting(Icons.Outlined.Memory, "模型", remote.selectedModel.ifBlank { "未选择" }) { open("model") }
+                Setting(Icons.Outlined.Memory, "模型", remote.selectedModel.ifBlank { remote.localModels.model.ifBlank { "跟随 Hermes" } }) { open("model") }
                 DividerLine()
-                Setting(Icons.Outlined.BarChart, "用量与重置", "由服务端管理") { open("usage") }
+                Setting(Icons.Outlined.BarChart, "用量", "近 30 天") { open("usage") }
             }
         }
         item {
@@ -74,6 +74,8 @@ internal fun SettingsHome(name: String, remote: HermesState, vm: AppViewModel, o
                 Setting(Icons.Outlined.Widgets, "连接应用") { open("apps") }
                 DividerLine()
                 Setting(Icons.Outlined.Devices, "连接设备") { open("devices") }
+                DividerLine()
+                Setting(Icons.Outlined.Memory, "长期记忆服务") { open("memoryService") }
                 DividerLine()
                 Setting(Icons.Outlined.Extension, "技能") { open("skills") }
                 DividerLine()

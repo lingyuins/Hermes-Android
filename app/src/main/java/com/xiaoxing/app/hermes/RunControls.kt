@@ -6,6 +6,7 @@ private fun JSONObject.identifier(key: String) = (opt(key) as? String)?.takeIf {
 private fun JSONObject.generation(): Long? = when (val value = opt("execution_generation")) {
     is Int -> value.toLong()
     is Long -> value
+    null -> null
     else -> null
 }?.takeIf { it >= 0 }
 

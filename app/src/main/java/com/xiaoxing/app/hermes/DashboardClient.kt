@@ -675,7 +675,7 @@ class DashboardClient(
 
     private fun rpcFailure(cause: Throwable?): IOException {
         if (cause is DashboardClosedException || cause is DashboardDisconnectedException) {
-            return cause as IOException
+            return cause
         }
         return cause as? DashboardRpcException ?: DashboardDisconnectedException()
     }
@@ -1099,6 +1099,7 @@ class DashboardClient(
             "/api/model/options",
             "/api/pairing",
             "/api/plugins",
+            "/api/providers/custom-endpoints",
             "/api/providers/oauth",
             "/api/sessions",
             "/api/skills",

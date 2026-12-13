@@ -13,7 +13,11 @@ import java.util.UUID
 // IDs, not display strings, are the storage and navigation identity.
 enum class NoteKind { MEMORY, IDEA, TASK, MESSAGE }
 data class Note(val id: String = UUID.randomUUID().toString(), val kind: NoteKind,
-    val title: String, val body: String = "", val updated: String = now(), val done: Boolean = false)
+    val title: String, val body: String = "", val updated: String = now(), val done: Boolean = false,
+    val dueDate: String = "")
+
+fun tasksOn(notes: List<Note>, day: java.time.LocalDate, includeAll: Boolean = false): List<Note> =
+    notes.filter { it.kind == NoteKind.TASK && (includeAll || it.dueDate == day.toString()) }
 fun now(): String = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
 
 interface NotebookRepository {
@@ -63,7 +67,7 @@ internal class NotebookFiles(private val dir: File, private val legacy: () -> St
         check(read() == previous) { "笔记内容已变化，请重新读取" }
         val array = JSONArray()
         notes.forEach { array.put(JSONObject().put("id", it.id).put("kind", it.kind.name)
-            .put("title", it.title).put("body", it.body).put("updated", it.updated).put("done", it.done)) }
+            .put("title", it.title).put("body", it.body).put("updated", it.updated).put("done", it.done).put("dueDate", it.dueDate)) }
         val raw = array.toString()
         check(decode(raw) == notes)
         if (primary.exists()) replace(backup, previous)
@@ -105,7 +109,7 @@ internal class NotebookFiles(private val dir: File, private val legacy: () -> St
             val id = row.get("id") as String
             require(id.isNotBlank() && ids.add(id))
             Note(id, NoteKind.valueOf(row.get("kind") as String), row.get("title") as String,
-                row.get("body") as String, row.get("updated") as String, row.get("done") as Boolean)
+                row.get("body") as String, row.get("updated") as String, row.get("done") as Boolean, row.optString("dueDate", ""))
         }
     }
 }

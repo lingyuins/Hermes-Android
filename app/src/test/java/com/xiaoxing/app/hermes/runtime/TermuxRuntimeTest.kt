@@ -87,6 +87,18 @@ class TermuxRuntimeTest {
         return config
     }
 
+    @Test fun offlineModelSdkIsVerifiedBeforeExtraction() {
+        val root = work.newFolder()
+        assertThrows(IllegalStateException::class.java) {
+            TermuxRuntime.installModelSdk(root) { "broken".byteInputStream() }
+        }
+        TermuxRuntime.installModelSdk(root) { File("src/main/assets", it).inputStream() }
+        val sdk = File(root, "data/data/com.termux/files/usr/lib/hermes-agent/xiaoxing-sdk")
+        assertTrue(File(sdk, "anthropic/__init__.py").isFile)
+        assertTrue(File(sdk, "docstring_parser/__init__.py").isFile)
+        assertTrue(File("src/main/assets/termux-hermes.sh").readText().contains(":\$root/xiaoxing-sdk"))
+    }
+
     @Test fun realPackageExtractionAndActivation() {
         val assets = System.getenv("TERMUX_TEST_ASSETS")
         assumeNotNull(assets)
@@ -100,6 +112,7 @@ class TermuxRuntimeTest {
         }
         TermuxRuntime.prepare(dir, File("src/main/assets/termux-hermes.sh").readText(),
             File("src/main/assets/termux-gateway.py").readText())
+        TermuxRuntime.installModelSdk(dir) { File("src/main/assets", it).inputStream() }
         TermuxRuntime.relocate(dir, layout.rootfs)
         val config = tempConfig(layout)
         RuntimeTransaction(layout).activate(dir, config) {
@@ -109,10 +122,27 @@ class TermuxRuntimeTest {
         assertTrue(TermuxRuntime.ready(layout.rootfs))
         val prefix = File(TermuxRuntime.command(layout, layout.rootfs).environment().getValue("PREFIX"))
         assertTrue(File(prefix, "bin/sh").canExecute())
+        val launcher = File(prefix, "bin/hermes")
+        val good = launcher.readText()
+        val gateway = File(prefix, "bin/xiaoxing-gateway.py").readText()
+        launcher.writeText(good.replace("\n", "\r\n"))
+        layout.installedMarker().writeText(TermuxRuntime.LEGACY_VERSION)
+        assertFalse(TermuxRuntime.ready(layout.rootfs))
+        assertThrows(IllegalStateException::class.java) {
+            TermuxRuntime.upgrade(layout, good, gateway) { error("probe failed") }
+        }
+        assertEquals(TermuxRuntime.LEGACY_VERSION, layout.installedMarker().readText())
+        TermuxRuntime.upgrade(layout, good, gateway) { assertTrue(TermuxRuntime.ready(layout.rootfs)) }
+        assertEquals(TermuxRuntime.VERSION, layout.installedMarker().readText())
+        assertEquals(good, launcher.readText())
         val root = File(prefix, "lib/hermes-agent")
         val pythonBin = File(root, "tools/python/$termuxPrefix/bin")
         assertEquals("home = ${pythonBin.absolutePath}", File(root, "venv/pyvenv.cfg").readLines().first())
         assertTrue(File(root, "venv/lib/python3.14/site-packages/certifi/cacert.pem").isFile)
+        val link = File(root, "venv/bin/python").toPath()
+        Files.delete(link)
+        Files.createSymbolicLink(link, File(prefix, "bin/bash").toPath())
+        assertFalse(TermuxRuntime.ready(layout.rootfs))
         for (lib in listOf("libandroid-support.so", "libiconv.so", "libreadline.so.8")) {
             assertTrue(File(root, "runtime-libs/lib/$lib").isFile)
         }
