@@ -1,5 +1,6 @@
 package com.xiaoxing.app.hermes
 
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -53,6 +54,62 @@ class ChatHistoryStoreTest {
         assertEquals(listOf(row("profile-boundary")), store.load(ChatScope("env-a", "a/b"), "c"))
         assertEquals(listOf(row("session-boundary")), store.load(ChatScope("env-a", "a"), "b/c"))
         assertEquals(emptyList<RemoteRow>(), store.load(ChatScope("env-a", "other"), "shared"))
+    }
+
+    @Test
+    fun searchFindsOnlyCachedMessagesInTheRequestedEnvironmentAndProfile() = runBlocking {
+        val root = root()
+        val store = ChatHistoryStore(root)
+        store.save(ChatScope("env-a", "work"), "session-1", listOf(
+            row("first", body = "我喜欢安静的办公室"), row("second", body = "另一条消息"),
+        ))
+        store.save(ChatScope("env-a", "default"), "session-1", listOf(row("private", body = "安静的书房")))
+        store.save(ChatScope("env-a", "default"), "session-2", listOf(row("third", body = "安静的庭院")))
+        store.save(ChatScope("env-b", "work"), "session-3", listOf(row("fourth", body = "安静的会议室")))
+
+        assertEquals(listOf(CachedMessageMatch("session-1", "first", "我喜欢安静的办公室")),
+            store.search(ChatScope("env-a", "work"), " 安静 ").matches)
+        assertEquals(CachedSearch(), store.search(ChatScope("env-a", "work"), "没有"))
+        assertEquals(CachedSearch(), store.search(ChatScope("env-a", "work"), " "))
+    }
+
+    @Test
+    fun searchReportsUnreadableFilesAndKeepsOtherMatches() = runBlocking {
+        val root = root()
+        val store = ChatHistoryStore(root)
+        val scope = ChatScope("env")
+        store.save(scope, "broken", listOf(row("m1")))
+        files(root).single().writeText("{")
+        store.save(scope, "healthy", listOf(row("m2")))
+
+        val result = store.search(scope, "BODY")
+        assertTrue(result.incomplete)
+        assertEquals(listOf(CachedMessageMatch("healthy", "m2", "body-m2")), result.matches)
+    }
+
+    @Test
+    fun searchShowsTheMatchedPartOfLongMessagesAndIgnoresRoleNames() = runBlocking {
+        val store = ChatHistoryStore(root())
+        val scope = ChatScope("env")
+        val body = "前面的段落\n".repeat(200) + "交付日期" + "很长的后文".repeat(200)
+        store.save(scope, "session", listOf(row("m1", body = body, title = "assistant")))
+
+        val preview = store.search(scope, "交付日期").matches.single().preview
+        assertTrue(preview.contains("交付日期"))
+        assertFalse(preview.contains('\n'))
+        assertTrue(preview.length < body.length)
+        assertTrue(store.search(scope, "assistant").matches.isEmpty())
+    }
+
+    @Test
+    fun searchLimitsResultsStartingWithTheNewestMessage() = runBlocking {
+        val store = ChatHistoryStore(root())
+        val scope = ChatScope("env")
+        store.save(scope, "session", (1..101).map { row("m$it") })
+
+        val result = store.search(scope, "body")
+        assertTrue(result.truncated)
+        assertEquals((101 downTo 2).map { "m$it" }, result.matches.map { it.messageId })
     }
 
     @Test

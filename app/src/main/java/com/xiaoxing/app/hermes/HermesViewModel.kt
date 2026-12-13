@@ -408,12 +408,20 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun openSession(id: String) = action { client ->
         require(mutable.value.taskSettled) { "请先处理当前任务" }
-        persist(); stopObserver(); clearSession()
-        val env = mutable.value.active!!
-        change { it.copy(sessionId = id, messages = history.load(scope(env), id)) }
         persist()
-        if (client.dashboard != null) resumeDashboard(client) else loadMessages(client)
+        val cached = withContext(Dispatchers.IO) { history.load(scope(client.environment), id) }
+        stopObserver()
+        clearSession()
+        change { it.copy(sessionId = id, messages = cached) }
+        persist()
+        if (mutable.value.connected) {
+            if (client.dashboard != null) resumeDashboard(client) else loadMessages(client)
+        }
     }
+
+    internal suspend fun searchCachedMessages(scope: ChatScope, query: String): CachedSearch =
+        withContext(Dispatchers.IO) { history.search(scope, query) }
+
     private suspend fun loadMessages(client: RemoteConnection, more: Boolean = false) {
         val id = mutable.value.sessionId
         if (id.isBlank()) return

@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.automirrored.outlined.NoteAdd
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -28,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xiaoxing.app.data.Note
 import com.xiaoxing.app.data.NoteKind
+import com.xiaoxing.app.data.TaggedNotes
 import com.xiaoxing.app.data.overdueTasks
 import com.xiaoxing.app.data.postponedDate
 import io.github.suqi8.coui.kmp.theme.COUITheme
@@ -60,9 +62,22 @@ internal fun ActionLabel(text: String, modifier: Modifier = Modifier, primary: B
 }
 
 @Composable
+internal fun NoteTags(notes: TaggedNotes, select: (String) -> Unit) {
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            FilterChip(notes.selected.isEmpty(), { select("") }, label = { Text("全部") })
+        }
+        items(notes.tags) { tag ->
+            FilterChip(notes.selected == tag, { select(tag) }, label = { Text(tag) })
+        }
+    }
+}
+
+@Composable
 internal fun MemoryPage(notes: List<Note>, showHero: Boolean, hide: () -> Unit, add: () -> Unit,
                         importText: () -> Unit, apps: () -> Unit, chat: () -> Unit, open: (Note) -> Unit) {
-    val memories = remember(notes) { notes.filter { it.kind == NoteKind.MEMORY }.sortedByDescending { it.updated } }
+    var selectedTag by rememberSaveable { mutableStateOf("") }
+    val memories = remember(notes, selectedTag) { TaggedNotes(notes, NoteKind.MEMORY, selectedTag) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { HomeTitle("记忆", Icons.AutoMirrored.Outlined.NoteAdd, "添加记忆", add) }
         if (showHero) item {
@@ -86,7 +101,8 @@ internal fun MemoryPage(notes: List<Note>, showHero: Boolean, hide: () -> Unit, 
                 Spacer(Modifier.height(0.dp))
             }
         }
-        if (memories.isEmpty()) item {
+        if (memories.tags.isNotEmpty()) item { NoteTags(memories) { selectedTag = it } }
+        if (memories.entries.isEmpty()) item {
             GlassCard {
                 Crown()
                 Text("我对你的了解", color = ink(), fontSize = 18.sp, fontWeight = FontWeight.Medium)
@@ -94,11 +110,13 @@ internal fun MemoryPage(notes: List<Note>, showHero: Boolean, hide: () -> Unit, 
                 ActionLabel("添加第一条记忆", Modifier.fillMaxWidth(), click = add)
             }
         }
-        items(memories, key = { it.id }) { note ->
+        items(memories.entries, key = { it.id }) { note ->
             GlassCard(Modifier.clip(card).clickable { open(note) }) {
                 Crown()
+                if (note.pinned) Text("已置顶", color = accent(), fontSize = 12.sp)
                 Text(note.title, color = ink(), fontSize = 18.sp, fontWeight = FontWeight.Medium,
                     maxLines = 3, overflow = TextOverflow.Ellipsis)
+                if (note.tags.isNotEmpty()) Text(note.tags.joinToString(" · "), color = accent(), fontSize = 13.sp)
                 Text("更新于 ${note.updated}", color = muted(), fontSize = 12.sp)
                 if (note.body.isNotEmpty()) {
                     Spacer(Modifier.fillMaxWidth().height(1.dp).background(ink().copy(.05f)))

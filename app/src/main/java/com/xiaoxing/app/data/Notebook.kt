@@ -16,15 +16,43 @@ import java.util.UUID
 enum class NoteKind { MEMORY, IDEA, TASK, MESSAGE }
 data class Note(val id: String = UUID.randomUUID().toString(), val kind: NoteKind,
     val title: String, val body: String = "", val updated: String = now(), val done: Boolean = false,
-    val dueDate: String = "", val dueTime: String = "")
+    val dueDate: String = "", val dueTime: String = "", val tags: List<String> = emptyList(),
+    val pinned: Boolean = false)
 
-internal fun memoryFromMessage(text: String, source: String): Note? {
-    val content = text.trim()
-    if (content.isBlank()) return null
-    val title = content.lineSequence().firstOrNull { it.isNotBlank() }?.take(48).orEmpty()
-        .ifBlank { "来自聊天的记忆" }
-    return Note(kind = NoteKind.MEMORY, title = title, body = "来源 · $source\n\n$content")
+internal fun parseTags(value: String): List<String> = value.split(',', '，')
+    .map(String::trim)
+    .filter(String::isNotEmpty)
+    .distinctBy(String::lowercase)
+
+internal class TaggedNotes(notes: List<Note>, kind: NoteKind, tag: String) {
+    private val all = notes.filter { it.kind == kind }
+    val tags = all.flatMap { it.tags }.distinctBy(String::lowercase).sorted()
+    val selected = tags.find { it.equals(tag, ignoreCase = true) }.orEmpty()
+    val entries = all.asReversed()
+        .filter { note -> selected.isEmpty() || note.tags.any { it.equals(selected, ignoreCase = true) } }
+        .sortedWith(compareByDescending<Note> { it.pinned }.thenByDescending { it.updated })
 }
+
+internal fun noteFromMessage(text: String, source: String, kind: NoteKind): Note? {
+    val content = text.trim()
+    if (content.isEmpty()) return null
+    val title = content.lineSequence().first().take(48).dropLastWhile(Char::isHighSurrogate)
+    return when (kind) {
+        NoteKind.MEMORY -> Note(kind = kind, title = title, body = "来源 · $source\n\n$content")
+        NoteKind.IDEA -> Note(kind = kind, title = title, body = content)
+        NoteKind.TASK -> Note(kind = kind, title = title, body = if (title == content) "" else content,
+            dueDate = LocalDate.now().toString())
+        NoteKind.MESSAGE -> error("不能将聊天消息再次保存为聊天消息")
+    }
+}
+
+private val placeholder = Regex("""\{\{([^{}\r\n]+)\}\}""")
+
+internal fun promptFields(template: String): List<String> = placeholder.findAll(template)
+    .map { it.groupValues[1].trim() }.filter(String::isNotEmpty).distinct().toList()
+
+internal fun fillPrompt(template: String, values: Map<String, String>): String =
+    placeholder.replace(template) { match -> values[match.groupValues[1].trim()] ?: match.value }
 
 fun tasksOn(notes: List<Note>, day: LocalDate, includeAll: Boolean = false): List<Note> =
     notes.filter { it.kind == NoteKind.TASK && (includeAll || it.dueDate == day.toString()) }
@@ -104,7 +132,8 @@ internal class NotebookFiles(private val dir: File, private val legacy: () -> St
         val array = JSONArray()
         notes.forEach { array.put(JSONObject().put("id", it.id).put("kind", it.kind.name)
             .put("title", it.title).put("body", it.body).put("updated", it.updated).put("done", it.done)
-            .put("dueDate", it.dueDate).put("dueTime", it.dueTime)) }
+            .put("dueDate", it.dueDate).put("dueTime", it.dueTime)
+            .put("tags", JSONArray(it.tags)).put("pinned", it.pinned)) }
         val raw = array.toString()
         check(decode(raw) == notes)
         if (primary.exists()) replace(backup, previous)
@@ -145,15 +174,27 @@ internal class NotebookFiles(private val dir: File, private val legacy: () -> St
             val row = array.getJSONObject(index)
             val id = row.get("id") as String
             require(id.isNotBlank() && ids.add(id))
+            val tags = row.optJSONArray("tags")?.let { values ->
+                List(values.length()) { values.getString(it) }
+            }.orEmpty()
             Note(id, NoteKind.valueOf(row.get("kind") as String), row.get("title") as String,
                 row.get("body") as String, row.get("updated") as String, row.get("done") as Boolean,
-                row.optString("dueDate", ""), row.optString("dueTime", ""))
+                row.optString("dueDate", ""), row.optString("dueTime", ""), tags, row.optBoolean("pinned"))
         }
     }
 }
+internal fun searchPreview(text: String, matchIndex: Int): String {
+    val start = (matchIndex - 24).coerceAtLeast(0)
+    val end = (start + 180).coerceAtMost(text.length)
+    val excerpt = text.substring(start, end).replace('\n', ' ').replace('\r', ' ')
+        .dropWhile(Char::isLowSurrogate).dropLastWhile(Char::isHighSurrogate)
+    return (if (start > 0) "…" else "") + excerpt + (if (end < text.length) "…" else "")
+}
+
 fun searchNotes(notes: List<Note>, query: String): List<Note> {
     val term = query.trim()
     return if (term.isEmpty()) emptyList() else notes.filter {
-        it.title.contains(term, ignoreCase = true) || it.body.contains(term, ignoreCase = true)
+        it.title.contains(term, ignoreCase = true) || it.body.contains(term, ignoreCase = true) ||
+            it.tags.any { tag -> tag.contains(term, ignoreCase = true) }
     }
 }

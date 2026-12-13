@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xiaoxing.app.data.Note
 import com.xiaoxing.app.data.NoteKind
+import com.xiaoxing.app.data.TaggedNotes
 
 private data class Idea(val symbol: String, val title: String, val caption: String, val prompt: String)
 
@@ -49,9 +50,11 @@ internal fun InspirationSheet(notes: List<Note>, ready: Boolean, dismiss: () -> 
     val mine = "我的灵感"
     val categories = collections.keys.toList() + mine
     var filter by rememberSaveable { mutableStateOf(categories.first()) }
+    var selectedTag by rememberSaveable { mutableStateOf("") }
+    val ideas = remember(notes, selectedTag) { TaggedNotes(notes, NoteKind.IDEA, selectedTag) }
     val tabs = rememberLazyListState()
     val list = rememberLazyListState()
-    LaunchedEffect(filter) {
+    LaunchedEffect(filter, selectedTag) {
         tabs.animateScrollToItem(categories.indexOf(filter))
         list.scrollToItem(0)
     }
@@ -82,10 +85,11 @@ internal fun InspirationSheet(notes: List<Note>, ready: Boolean, dismiss: () -> 
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (filter == mine) {
                     if (ready) item { ActionLabel("＋  记下一个新想法", Modifier.fillMaxWidth(), click = add) }
-                    val entries = notes.filter { it.kind == NoteKind.IDEA }.asReversed()
-                    if (entries.isEmpty()) item { Text("你保存的想法会出现在这里。", Modifier.padding(12.dp), color = muted()) }
-                    items(entries, key = { it.id }) { note ->
-                        IdeaRow("💡", note.title, note.body.ifBlank { note.updated }) { open(note) }
+                    if (ideas.tags.isNotEmpty()) item { NoteTags(ideas) { selectedTag = it } }
+                    if (ideas.entries.isEmpty()) item { Text("你保存的想法会出现在这里。", Modifier.padding(12.dp), color = muted()) }
+                    items(ideas.entries, key = { it.id }) { note ->
+                        val description = note.tags.joinToString(" · ").ifEmpty { note.body.ifBlank { note.updated } }
+                        IdeaRow(if (note.pinned) "📌" else "💡", note.title, description) { open(note) }
                     }
                 } else {
                     collections.forEach { (label, rows) ->

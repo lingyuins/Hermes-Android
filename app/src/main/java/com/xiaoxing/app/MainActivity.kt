@@ -2,6 +2,7 @@ package com.xiaoxing.app
 
 import android.content.Intent
 import android.net.Uri
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import android.os.Bundle
 import android.provider.Settings
@@ -13,8 +14,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.FilterChip
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -234,13 +237,19 @@ private fun AppContent(vm: AppViewModel) {
     val home = route.isEmpty() && editing == null && detail == null
     val localChatDraft by vm.localDraft.collectAsStateWithLifecycle()
     val pages = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    fun showChat() {
+        detail = null
+        route = ""
+        fromHome = false
+        ideas = false
+        pages.removeState("ideas")
+        tabName = Tab.CHAT.name
+    }
     fun prompt(text: String) {
         val draft = if (remote.active == null) localChatDraft else remote.draft
         val next = if (draft.isBlank()) text else "$draft\n$text"
         if (remote.active == null) vm.localDraft.value = next else hermes.setDraft(next)
-        ideas = false
-        pages.removeState("ideas")
-        tabName = Tab.CHAT.name
+        showChat()
     }
     fun add(kind: NoteKind) { editing = Note(kind = kind, title = "") }
     fun importText() { picker.launch(arrayOf("text/plain", "text/markdown")) }
@@ -263,9 +272,18 @@ private fun AppContent(vm: AppViewModel) {
                 when {
                     editing != null -> Editor(editing!!, saving, { editing = it }, vm::saveEditor, { editing = null })
                     detail != null -> NoteDetail(detail!!, saving, { editing = detail; detail = null },
-                        { vm.delete(detail!!.id) }, change = { updated -> vm.save(updated) { detail = null } },
-                        postpone = vm::postpone)
-                    route == "search" -> SearchPage(notes, { detail = it })
+                        { vm.delete(detail!!.id) }, change = { updated ->
+                            vm.save(updated) {
+                                if (detail?.id == updated.id) detail = updated.takeUnless { it.kind == NoteKind.TASK }
+                            }
+                        },
+                        postpone = vm::postpone, prompt = ::prompt)
+                    route == "search" -> pages.SaveableStateProvider("search") {
+                        SearchPage(notes, remote, hermes, open = { detail = it }) { id ->
+                            if (id != remote.sessionId) hermes.openSession(id)
+                            showChat()
+                        }
+                    }
                     route == "service" -> HermesConnectionPage(hermes) { route = "model" }
                     route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
                     route in DashboardSettings.paths -> DashboardSettingsPage(route, hermes) { route = "service" }
@@ -273,10 +291,11 @@ private fun AppContent(vm: AppViewModel) {
                     route.isNotEmpty() -> SettingsPage(route, vm, remote, notes, { route = it }, { notice = it })
                     tab == Tab.CHAT && (remote.active != null || ready || notes.isNotEmpty()) -> pages.SaveableStateProvider(tab.name) {
                         val small = compact || ime
-                        ChatPage(remote, hermes, name, notes, small, reply = ::prompt, saveMemory = vm::saveMessageAsMemory, openNote = { detail = it },
-                            environment = { homeRoute("service") })
+                        ChatPage(remote, hermes, name, notes, small, reply = ::prompt, capture = vm::captureMessage,
+                            openNote = { detail = it }, environment = { homeRoute("service") })
                         ChatHeader(remote, hermes, small, settings = { route = "settings" },
-                            search = { homeRoute("search") }, environment = { homeRoute("service") })
+                            search = { pages.removeState("search"); homeRoute("search") },
+                            environment = { homeRoute("service") })
                     }
                     readFailed -> Column(Modifier.padding(24.dp)) {
                         Text("无法读取笔记，已暂停写入以保护原始数据。")
@@ -381,22 +400,51 @@ private fun Field(value: String, change: (String) -> Unit, label: String, modifi
     if (field.text != value) field = field.copy(text = value)
     TextField(value = field, onValueChange = { field = it; change(it.text) }, label = label, modifier = modifier.fillMaxWidth())
 }
+private val NoteKind.searchLabel: String
+    get() = when (this) {
+        NoteKind.MEMORY -> "记忆"
+        NoteKind.IDEA -> "灵感"
+        NoteKind.TASK -> "待办"
+        NoteKind.MESSAGE -> "聊天"
+    }
+
 @Composable
-private fun NoteCard(note: Note, action: () -> Unit) {
-    Panel { Text(if(note.kind == NoteKind.MEMORY) "♛" else "✦", fontSize = 24.sp, color = COUITheme.colorScheme.primary)
-        Text(note.title, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+private fun NoteCard(note: Note, term: String, action: () -> Unit) {
+    val kind = note.kind.searchLabel
+    Panel {
+        Caption(if (note.pinned) "$kind · 已置顶" else kind)
+        Text(searchPreview(note.title, note.title.indexOf(term, ignoreCase = true)),
+            fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 3)
         Caption("更新于 ${note.updated}")
-        if(note.body.isNotEmpty()) Text(note.body, maxLines = 4, lineHeight = 27.sp)
+        if (note.tags.isNotEmpty()) Caption(note.tags.joinToString(" · "))
+        if (note.body.isNotEmpty()) {
+            Text(searchPreview(note.body, note.body.indexOf(term, ignoreCase = true)), maxLines = 4, lineHeight = 27.sp)
+        }
         TextButton(text = "展开全文", onClick = action)
     }
 }
 @Composable
 private fun Editor(note: Note, saving: Boolean, change: (Note) -> Unit, save: () -> Unit, cancel: () -> Unit) {
+    var tagInput by rememberSaveable(note.id) { mutableStateOf(note.tags.joinToString(", ")) }
+    val bodyLabel = when (note.kind) {
+        NoteKind.TASK -> "时间、备注与准备事项"
+        NoteKind.IDEA -> "提示词，可用 {{主题}} 填写变量"
+        else -> "写下更多细节…"
+    }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { Panel {
             Field(note.title, { if (!saving) change(note.copy(title = it)) }, "标题（必填）")
-            Field(note.body, { if (!saving) change(note.copy(body = it)) },
-                if (note.kind == NoteKind.TASK) "时间、备注与准备事项" else "写下更多细节…")
+            Field(note.body, { if (!saving) change(note.copy(body = it)) }, bodyLabel)
+            if (note.kind == NoteKind.MEMORY || note.kind == NoteKind.IDEA) {
+                Field(tagInput, { value ->
+                    if (!saving) {
+                        tagInput = value
+                        change(note.copy(tags = parseTags(value)))
+                    }
+                }, "标签，用逗号分隔")
+                TextButton(text = if (note.pinned) "取消置顶" else "置顶", enabled = !saving,
+                    onClick = { change(note.copy(pinned = !note.pinned)) })
+            }
             if (note.kind == NoteKind.TASK) {
                 val context = LocalContext.current
                 TextButton(text = "安排日期 · ${note.dueDate.ifBlank { "选择日期" }}", enabled = !saving, onClick = {
@@ -427,12 +475,33 @@ private fun Editor(note: Note, saving: Boolean, change: (Note) -> Unit, save: ()
 }
 @Composable
 private fun NoteDetail(note: Note, saving: Boolean, edit: () -> Unit, delete: () -> Unit,
-                       change: (Note) -> Unit, postpone: (Note) -> Unit) {
-    var confirm by remember { mutableStateOf(false) }
+                       change: (Note) -> Unit, postpone: (Note) -> Unit, prompt: (String) -> Unit) {
+    var confirm by remember(note.id) { mutableStateOf(false) }
+    val content = note.body.ifBlank { note.title }
+    val fields = remember(note.kind, content) {
+        if (note.kind == NoteKind.IDEA) promptFields(content) else emptyList()
+    }
+    var values by rememberSaveable(note.id) { mutableStateOf(emptyMap<String, String>()) }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { Panel { Text(note.title, fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption(note.updated)
+            if (note.pinned) Caption("已置顶")
+            if (note.tags.isNotEmpty()) Caption("标签 · ${note.tags.joinToString(" · ")}")
             if (note.dueDate.isNotBlank()) Caption("安排日期 · ${note.dueDate}${note.dueTime.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}")
-            SelectionContainer { Text(if (note.body.isBlank()) note.title else note.body, lineHeight = 28.sp) } } }
+            SelectionContainer { Text(content, lineHeight = 28.sp) } } }
+        if (note.kind == NoteKind.MEMORY || note.kind == NoteKind.IDEA) {
+            items(fields, key = { it }) { field ->
+                Field(values[field].orEmpty(), { values = values + (field to it) }, field)
+            }
+            item {
+                TextButton(text = "加入聊天草稿", enabled = !saving && fields.all { !values[it].isNullOrBlank() },
+                    onClick = { prompt(if (fields.isEmpty()) content else fillPrompt(content, values)) },
+                    modifier = Modifier.fillMaxWidth())
+            }
+            item {
+                TextButton(text = if (note.pinned) "取消置顶" else "置顶", enabled = !saving,
+                    onClick = { change(note.copy(pinned = !note.pinned, updated = now())) })
+            }
+        }
         if (note.kind == NoteKind.TASK) item { Panel {
             TextButton(text = if (note.done) "标记待完成" else "标记完成", enabled = !saving,
                 onClick = { change(note.copy(done = !note.done, updated = now())) })
@@ -449,13 +518,74 @@ private fun NoteDetail(note: Note, saving: Boolean, edit: () -> Unit, delete: ()
     }
 }
 @Composable
-private fun SearchPage(notes: List<Note>, open: (Note) -> Unit) {
+private fun SearchPage(notes: List<Note>, state: HermesState, vm: HermesViewModel,
+                       open: (Note) -> Unit, openSession: (String) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
-    val results = remember(notes, query) { searchNotes(notes, query) }
+    var category by rememberSaveable { mutableStateOf<NoteKind?>(null) }
+    val term = query.trim()
+    val results = remember(notes, term, category) {
+        searchNotes(notes, term).filter { category == null || it.kind == category }
+    }
+    val includeChat = category == null || category == NoteKind.MESSAGE
+    val sessions = remember(state.sessions, state.connected, term, includeChat) {
+        if (includeChat && state.connected && term.isNotEmpty()) state.sessions.matchingSessions(term) else emptyList()
+    }
+    val searchScope = state.active?.takeIf { includeChat }?.let { ChatScope(it.id, it.profile) }
+    var cached by remember(term, searchScope) { mutableStateOf<CachedSearch?>(null) }
+    LaunchedEffect(term, searchScope) {
+        if (term.isEmpty() || searchScope == null) return@LaunchedEffect
+        delay(250)
+        cached = vm.searchCachedMessages(searchScope, term)
+    }
+    val search = cached
+    val canSwitch = !state.busy && state.taskSettled
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { Field(query, { query = it }, "搜索聊天、安排、记忆和灵感") }
-        item { Caption(if(query.isBlank()) "输入关键词，搜索本机内容" else "找到 ${results.size} 条内容") }
-        items(results, key = { it.id }) { NoteCard(it) { open(it) } }
+        item { Field(query, { query = it }, "搜索聊天、安排、记忆、标签和灵感") }
+        item {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { FilterChip(category == null, { category = null }, label = { Text("全部") }) }
+                items(listOf(NoteKind.MESSAGE, NoteKind.TASK, NoteKind.MEMORY, NoteKind.IDEA)) { kind ->
+                    FilterChip(category == kind, { category = kind }, label = { Text(kind.searchLabel) })
+                }
+            }
+        }
+        item {
+            val count = results.size + sessions.size + search?.matches.orEmpty().size
+            Caption(when {
+                term.isEmpty() -> "输入关键词，搜索本机内容"
+                searchScope != null && search == null -> "正在搜索本机内容…"
+                search?.truncated == true -> "显示 $count 条内容，其中缓存消息仅显示前 ${search.matches.size} 条"
+                else -> "找到 $count 条内容"
+            })
+        }
+        items(results, key = { "note:${it.id}" }) { NoteCard(it, term) { open(it) } }
+        if (sessions.isNotEmpty()) item { Caption("已加载的会话") }
+        items(sessions, key = { "session:${it.id}" }) { session ->
+            Panel {
+                Text(session.title, fontWeight = FontWeight.Medium)
+                if (session.title != session.id) Caption(session.id)
+                TextButton(text = "打开会话", enabled = session.id == state.sessionId || canSwitch,
+                    onClick = { openSession(session.id) })
+            }
+        }
+        if (term.isNotEmpty() && search != null) {
+            item { Caption("已缓存的会话消息") }
+            if (search.incomplete) item { Caption("部分聊天缓存无法读取，搜索结果可能不完整。") }
+            else if (search.matches.isEmpty()) {
+                item { Caption("没有匹配的已缓存消息") }
+            }
+            items(search.matches, key = { "chat:${it.sessionId.length}:${it.sessionId}:${it.messageId}" }) { result ->
+                Panel {
+                    val title = state.sessions.find { it.id == result.sessionId }?.title ?: result.sessionId
+                    Text("会话 · $title", fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium)
+                    Text(result.preview, maxLines = 5)
+                    TextButton(text = if (state.connected) "打开会话" else "查看缓存会话",
+                        enabled = result.sessionId == state.sessionId || canSwitch,
+                        onClick = { openSession(result.sessionId) })
+                }
+            }
+        }
     }
 }
 

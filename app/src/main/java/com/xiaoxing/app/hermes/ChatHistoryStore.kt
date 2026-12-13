@@ -1,5 +1,9 @@
 package com.xiaoxing.app.hermes
 
+import com.xiaoxing.app.data.searchPreview
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -16,6 +20,12 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 
 data class ChatScope(val environmentId: String, val profile: String = "default")
+internal data class CachedMessageMatch(val sessionId: String, val messageId: String, val preview: String)
+internal data class CachedSearch(
+    val matches: List<CachedMessageMatch> = emptyList(),
+    val incomplete: Boolean = false,
+    val truncated: Boolean = false,
+)
 
 /**
  * 合并两段历史：保留 older 的顺序；同 id 时 newer 的内容覆盖 older 且不改变位置；
@@ -37,9 +47,45 @@ class ChatHistoryStore(
     private val encode: (String) -> String = { it },
     private val decode: (String) -> String = { it },
 ) {
+    private data class Session(val id: String, val messages: List<RemoteRow>)
+
+    internal suspend fun search(scope: ChatScope, query: String): CachedSearch {
+        val term = query.trim()
+        if (term.isEmpty()) return CachedSearch()
+        val environment = File(root, sha256(scope.environmentId))
+        if (!environment.exists()) return CachedSearch()
+        val files = environment.listFiles { file -> file.isFile && file.extension == "json" }
+            ?: return CachedSearch(incomplete = true)
+        val matches = ArrayList<CachedMessageMatch>()
+        var incomplete = false
+        for (file in files.sortedByDescending { it.lastModified() }) {
+            currentCoroutineContext().ensureActive()
+            val session = try {
+                readSession(file, scope) ?: continue
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                incomplete = true
+                continue
+            }
+            for (row in session.messages.asReversed()) {
+                val index = row.body.indexOf(term, ignoreCase = true)
+                if (index < 0) continue
+                if (matches.size == MAX_SEARCH_RESULTS) return CachedSearch(matches, incomplete, truncated = true)
+                matches += CachedMessageMatch(session.id, row.id, searchPreview(row.body, index))
+            }
+        }
+        return CachedSearch(matches, incomplete)
+    }
+
     fun load(scope: ChatScope, sessionId: String): List<RemoteRow> {
         val file = fileFor(scope, sessionId)
         if (!file.exists()) return emptyList()
+        return readSession(file, scope, sessionId)?.messages
+            ?: error("聊天记录所属环境或配置不匹配：${file.absolutePath}")
+    }
+
+    private fun readSession(file: File, scope: ChatScope, expectedId: String? = null): Session? {
         if (!file.isFile) throw IllegalStateException("聊天记录不是普通文件：${file.absolutePath}")
         val text = decode(readText(file))
         try {
@@ -49,10 +95,9 @@ class ChatHistoryStore(
             }
             val storedScope = payload.getJSONObject("scope")
             if (storedScope.getString("environmentId") != scope.environmentId ||
-                storedScope.getString("profile") != scope.profile) {
-                throw IllegalStateException("聊天记录所属环境或配置不匹配：${file.absolutePath}")
-            }
-            if (payload.getString("sessionId") != sessionId) {
+                storedScope.getString("profile") != scope.profile) return null
+            val id = payload.getString("sessionId")
+            if ((expectedId != null && id != expectedId) || file != fileFor(scope, id)) {
                 throw IllegalStateException("聊天记录所属会话不匹配：${file.absolutePath}")
             }
             val rows = payload.getJSONArray("messages")
@@ -66,7 +111,7 @@ class ChatHistoryStore(
                     enabled = row.getBoolean("enabled"),
                 )
             }
-            return if (messages.size > MAX_MESSAGES) messages.takeLast(MAX_MESSAGES) else messages
+            return Session(id, if (messages.size > MAX_MESSAGES) messages.takeLast(MAX_MESSAGES) else messages)
         } catch (error: JSONException) {
             throw IllegalStateException("聊天记录损坏或格式不兼容：${file.absolutePath}", error)
         }
@@ -127,6 +172,7 @@ class ChatHistoryStore(
     companion object {
         const val MAX_MESSAGES = 500
         const val MAX_FILE_BYTES = 8 * 1024 * 1024
+        const val MAX_SEARCH_RESULTS = 100
         private const val FORMAT_VERSION = 1
     }
 }

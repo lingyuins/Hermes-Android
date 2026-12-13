@@ -44,7 +44,7 @@ import org.json.JSONObject
 
 @Composable
 internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, notes: List<Note>, compact: Boolean,
-                      reply: (String) -> Unit, saveMemory: (String, String) -> Boolean,
+                      reply: (String) -> Unit, capture: (String, String, NoteKind) -> Boolean,
                       openNote: (Note) -> Unit, environment: () -> Unit) {
     val local = state.active == null
     val records = remember(notes, local) {
@@ -90,15 +90,14 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
                     if (hasTask) item("task") {
                         CompositionLocalProvider(LocalContentColor provides c.labelPrimary) { TaskPanel(state, vm) }
                     }
-                    tail.reply?.let { body -> item("reply") { Message("assistant", body, reply = reply, saveMemory = saveMemory) } }
-                    tail.prompt?.let { body -> item("prompt") { Message("user", body, reply = reply, saveMemory = saveMemory) } }
+                    tail.reply?.let { body -> item("reply") { Message("assistant", body, reply = reply, capture = capture) } }
+                    tail.prompt?.let { body -> item("prompt") { Message("user", body, reply = reply, capture = capture) } }
                     items(state.messages.asReversed(), key = { "message:${it.id}" }) { row ->
-                        val source = if (row.title == "user") "我说" else "小星回复"
-                        Message(row.title, row.body, source = source, reply = reply, saveMemory = saveMemory)
+                        Message(row.title, row.body, reply = reply, capture = capture)
                     }
                     items(records, key = { "local:${it.id}" }) { note ->
                         Message("user", note.title, note.updated, open = { openNote(note) }, source = "本机记录",
-                            reply = reply, saveMemory = saveMemory)
+                            reply = reply, capture = capture)
                     }
                     if (state.hasOlderMessages) item("older") {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -157,10 +156,14 @@ private fun ColumnScope.Welcome(name: String, local: Boolean, connected: Boolean
 
 @Composable
 private fun Message(role: String, body: String, time: String? = null, open: (() -> Unit)? = null,
-                    source: String = "", reply: (String) -> Unit, saveMemory: (String, String) -> Boolean) {
+                    source: String = if (role == "user") "我说" else "小星回复",
+                    reply: (String) -> Unit, capture: (String, String, NoteKind) -> Boolean) {
     val mine = role == "user"
     val bubble = if (!mine) paper() else if (COUITheme.colorScheme.isDark) Color(0xff225580) else Color(0xffd6efff)
     var menu by remember(body, role) { mutableStateOf(false) }
+    fun saveAs(kind: NoteKind) {
+        if (capture(body, source, kind)) menu = false
+    }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxWidth()) {
@@ -211,9 +214,11 @@ private fun Message(role: String, body: String, time: String? = null, open: (() 
                             menu = false
                             reply(quotedDraft("", body))
                         })
-                        DropdownMenuItem(text = { Text("保存为记忆") }, onClick = {
-                            if (saveMemory(body, source.ifBlank { if (mine) "我说" else "小星回复" })) menu = false
-                        })
+                        if (body.isNotBlank()) {
+                            DropdownMenuItem(text = { Text("保存为记忆") }, onClick = { saveAs(NoteKind.MEMORY) })
+                            DropdownMenuItem(text = { Text("转为待办") }, onClick = { saveAs(NoteKind.TASK) })
+                            DropdownMenuItem(text = { Text("保存为灵感") }, onClick = { saveAs(NoteKind.IDEA) })
+                        }
                     }
                 }
             }

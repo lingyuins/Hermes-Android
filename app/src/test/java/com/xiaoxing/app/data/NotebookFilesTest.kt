@@ -14,7 +14,7 @@ class NotebookFilesTest {
         val repository = NotebookFiles(temp.root) { null }
         repository.load()
         val content = "选择偏好\n\n我喜欢安静的工作空间。"
-        val note = requireNotNull(memoryFromMessage(content, "小星回复"))
+        val note = requireNotNull(noteFromMessage(content, "小星回复", NoteKind.MEMORY))
         repository.save(listOf(note))
 
         val saved = NotebookFiles(temp.root) { null }.load().single()
@@ -22,7 +22,56 @@ class NotebookFilesTest {
         assertEquals(NoteKind.MEMORY, saved.kind)
         assertEquals("选择偏好", saved.title)
         assertEquals("来源 · 小星回复\n\n$content", saved.body)
-        assertNull(memoryFromMessage("  \n", "我说"))
+        assertNull(noteFromMessage("  \n", "我说", NoteKind.MEMORY))
+    }
+
+    @Test fun chatTaskAndIdeaKeepTheFullMessageWithoutAddingSourceTextToThePrompt() {
+        val content = "请写一份周报\n本周完成的内容\n下周计划"
+        val task = requireNotNull(noteFromMessage(content, "我说", NoteKind.TASK))
+        val idea = requireNotNull(noteFromMessage(content, "我说", NoteKind.IDEA))
+        assertEquals("请写一份周报", task.title)
+        assertEquals(content, task.body)
+        assertEquals(content, idea.body)
+        assertNull(task.reminderTime())
+        assertNotEquals(task.id, idea.id)
+    }
+
+    @Test fun aTemplateSubstitutesRepeatedFieldsOnlyOnceAndPreservesLiteralInput() {
+        val template = "关于 {{ 主题 }} 的{{格式}}，再次提到 {{主题}}。保留 {{ }}。"
+        val values = mapOf("主题" to "价格 $5 和 {{格式}}", "格式" to "表格")
+        assertEquals(listOf("主题", "格式"), promptFields(template))
+        assertEquals("关于 价格 $5 和 {{格式}} 的表格，再次提到 价格 $5 和 {{格式}}。保留 {{ }}。",
+            fillPrompt(template, values))
+    }
+
+    @Test fun legacyNotesDefaultToUnpinnedAndTagsPersistAndMatchSearch() {
+        val legacy = NotebookFiles(temp.root) {
+            """[{"id":"old","kind":"MEMORY","title":"旧记忆","body":"正文","updated":"today","done":false}]"""
+        }
+        val restoredLegacy = legacy.load().single()
+        assertTrue(restoredLegacy.tags.isEmpty())
+        assertFalse(restoredLegacy.pinned)
+
+        val tagged = restoredLegacy.copy(tags = parseTags("工作，偏好, 工作"), pinned = true)
+        legacy.save(listOf(tagged))
+        val restored = NotebookFiles(temp.root) { null }.load().single()
+
+        assertEquals(listOf("工作", "偏好"), restored.tags)
+        assertTrue(restored.pinned)
+        assertEquals(listOf(restored), searchNotes(listOf(restored), "偏好"))
+        assertEquals(listOf(restored), searchNotes(listOf(restored), "工作"))
+        assertEquals(listOf("工作", "偏好"), parseTags("工作, 工作，偏好"))
+    }
+
+    @Test fun ideasKeepPinsFirstAndRecoverWhenTheSelectedTagDisappears() {
+        val pinned = Note(kind = NoteKind.IDEA, title = "模板", updated = "2026-12-10", tags = listOf("AI"), pinned = true)
+        val later = Note(kind = NoteKind.IDEA, title = "新想法", updated = "2026-12-11", tags = listOf("ai"))
+        val other = Note(kind = NoteKind.IDEA, title = "其他", updated = "2026-12-12", tags = listOf("工作"))
+        val notes = listOf(pinned, later, other, note.copy(tags = listOf("私人")))
+        val selected = TaggedNotes(notes, NoteKind.IDEA, "ai")
+        assertEquals(listOf("AI", "工作"), selected.tags)
+        assertEquals(listOf(pinned, later), selected.entries)
+        assertEquals(listOf(pinned, other, later), TaggedNotes(notes, NoteKind.IDEA, "已删除").entries)
     }
 
     @Test fun datedTasksSurviveRestartAndUndatedTasksRemainAccessible() {
