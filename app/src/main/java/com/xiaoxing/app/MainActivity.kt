@@ -79,8 +79,9 @@ private fun AppContent(vm: AppViewModel) {
             fromHome = false
         } else route = "settings"
     }
-    var editing by remember { mutableStateOf<Note?>(null) }
-    var detail by remember { mutableStateOf<Note?>(null) }
+    var editing by vm.editing
+    val saving by vm.saving
+    var detail by vm.detail
     var ideas by rememberSaveable { mutableStateOf(false) }
     var notice by rememberSaveable { mutableStateOf<String?>(null) }
     val context = LocalContext.current
@@ -108,6 +109,7 @@ private fun AppContent(vm: AppViewModel) {
         }
     }
     BackHandler(route.isNotEmpty() || detail != null || editing != null) {
+        if (saving && (editing != null || detail != null)) return@BackHandler
         when { editing != null -> editing = null; detail != null -> detail = null
             else -> navigateBack() }
     }
@@ -128,12 +130,12 @@ private fun AppContent(vm: AppViewModel) {
         else -> tab.label
     }
     val home = route.isEmpty() && editing == null && detail == null
-    var localChatDraft by rememberSaveable { mutableStateOf("") }
+    val localChatDraft by vm.localDraft.collectAsStateWithLifecycle()
     val pages = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     fun prompt(text: String) {
         val draft = if (remote.active == null) localChatDraft else remote.draft
         val next = if (draft.isBlank()) text else "$draft\n$text"
-        if (remote.active == null) localChatDraft = next else hermes.setDraft(next)
+        if (remote.active == null) vm.localDraft.value = next else hermes.setDraft(next)
         ideas = false
         pages.removeState("ideas")
         tabName = Tab.CHAT.name
@@ -146,6 +148,7 @@ private fun AppContent(vm: AppViewModel) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .statusBarsPadding().navigationBarsPadding().imePadding()) {
             if (!home) PageHeader(title) {
+                if (saving && (editing != null || detail != null)) return@PageHeader
                 when {
                     editing != null -> editing = null
                     detail != null -> detail = null
@@ -154,13 +157,13 @@ private fun AppContent(vm: AppViewModel) {
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
-                    editing != null -> Editor(editing!!, { vm.save(it); editing = null }, { editing = null })
-                    detail != null -> NoteDetail(detail!!, { editing = detail; detail = null }, { vm.delete(detail!!.id); detail = null })
+                    editing != null -> Editor(editing!!, saving, { editing = it }, vm::saveEditor, { editing = null })
+                    detail != null -> NoteDetail(detail!!, saving, { editing = detail; detail = null }, { vm.delete(detail!!.id) })
                     route == "search" -> SearchPage(notes, { detail = it })
                     route == "service" -> HermesConnectionPage(hermes)
                     route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
                     route == "settings" -> SettingsHome(name, remote, vm, { route = it })
-                    route.isNotEmpty() -> SettingsPage(route, vm, notes, { route = it }, { notice = it })
+                    route.isNotEmpty() -> SettingsPage(route, vm, remote, notes, { route = it }, { notice = it })
                     tab == Tab.CHAT && (remote.active != null || ready) -> pages.SaveableStateProvider(tab.name) {
                         val small = compact || ime
                         ChatPage(remote, hermes, name, notes, small, openNote = { detail = it },
@@ -191,11 +194,8 @@ private fun AppContent(vm: AppViewModel) {
                 }
             }
             if (home && tab == Tab.CHAT) {
-                ChatComposer(remote, hermes, ready, localChatDraft, { localChatDraft = it },
-                    save = {
-                        vm.save(Note(kind = NoteKind.MESSAGE, title = localChatDraft.trim()))
-                        localChatDraft = ""
-                    }, importText = ::importText, model = { homeRoute("model") })
+                ChatComposer(remote, hermes, ready && !saving, localChatDraft, { vm.localDraft.value = it },
+                    save = vm::saveLocalMessage, importText = ::importText, model = { homeRoute("model") })
                 if (!ime) HomeDock(tab, { tabName = it.name }, { ideas = true })
             }
         }
@@ -280,23 +280,27 @@ private fun NoteCard(note: Note, action: () -> Unit) {
     }
 }
 @Composable
-private fun Editor(note: Note, save: (Note) -> Unit, cancel: () -> Unit) {
-    var title by rememberSaveable(note.id) { mutableStateOf(note.title) }
-    var body by rememberSaveable(note.id) { mutableStateOf(note.body) }
+private fun Editor(note: Note, saving: Boolean, change: (Note) -> Unit, save: () -> Unit, cancel: () -> Unit) {
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        item { Panel { Field(title, { title = it }, "标题（必填）"); Field(body, { body = it }, if(note.kind == NoteKind.TASK) "时间、备注与准备事项" else "写下更多细节…"); Caption("保存在此设备，不会自动上传。") } }
-        item { TextButton(text = "保存", enabled = title.isNotBlank(), onClick = { save(note.copy(title = title.trim(), body = body.trim(), updated = now())) }, modifier = Modifier.fillMaxWidth()) }
-        item { TextButton(text = "取消", onClick = cancel, modifier = Modifier.fillMaxWidth()) }
+        item { Panel {
+            Field(note.title, { if (!saving) change(note.copy(title = it)) }, "标题（必填）")
+            Field(note.body, { if (!saving) change(note.copy(body = it)) },
+                if (note.kind == NoteKind.TASK) "时间、备注与准备事项" else "写下更多细节…")
+            Caption("保存在此设备，不会自动上传。")
+        } }
+        item { TextButton(text = if (saving) "保存中…" else "保存", enabled = !saving && note.title.isNotBlank(),
+            onClick = save, modifier = Modifier.fillMaxWidth()) }
+        item { TextButton(text = "取消", enabled = !saving, onClick = cancel, modifier = Modifier.fillMaxWidth()) }
     }
 }
 @Composable
-private fun NoteDetail(note: Note, edit: () -> Unit, delete: () -> Unit) {
+private fun NoteDetail(note: Note, saving: Boolean, edit: () -> Unit, delete: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { Panel { Text(note.title, fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption(note.updated); SelectionContainer { Text(note.body.ifEmpty { note.title }, lineHeight = 28.sp) } } }
-        item { TextButton(text = "编辑", onClick = edit, modifier = Modifier.fillMaxWidth()) }
+        item { TextButton(text = "编辑", enabled = !saving, onClick = edit, modifier = Modifier.fillMaxWidth()) }
         item { TextButton(text = "删除", onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) }
-        if(confirm) item { Panel { Text("确定删除这条内容？此操作无法撤销。"); TextButton(text = "确认删除", onClick = delete); TextButton(text = "保留内容", onClick = { confirm = false }) } }
+        if(confirm) item { Panel { Text("确定删除这条内容？此操作无法撤销。"); TextButton(text = "确认删除", enabled = !saving, onClick = delete); TextButton(text = "保留内容", enabled = !saving, onClick = { confirm = false }) } }
     }
 }
 @Composable
@@ -326,7 +330,7 @@ private fun routeTitle(route: String): String = when(route) {
 }
 
 @Composable
-private fun SettingsPage(route: String, vm: AppViewModel, notes: List<Note>, open: (String) -> Unit, notice: (String) -> Unit) {
+private fun SettingsPage(route: String, vm: AppViewModel, remote: HermesState, notes: List<Note>, open: (String) -> Unit, notice: (String) -> Unit) {
     val context = LocalContext.current
     val name by vm.name.collectAsStateWithLifecycle()
     val mode by vm.theme.collectAsStateWithLifecycle()
@@ -347,7 +351,16 @@ private fun SettingsPage(route: String, vm: AppViewModel, notes: List<Note>, ope
                 if(route == "tools") item { Panel { Text("聊天工具", fontWeight = FontWeight.Bold); Caption("Telegram · QQ\n需要服务端提供绑定与推送能力，当前均未连接。") } }
             }
             "logs" -> item { DiagnosticsPanel() }
-            "background" -> item { Panel { Text("后台连接未启动", fontSize = 20.sp, fontWeight = FontWeight.Bold); Text("接入服务后，后台持续连接需要前台服务和常驻通知。当前版本不会悄悄启动后台任务。", lineHeight = 27.sp); TextButton(text = "打开应用系统设置", onClick = { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:${context.packageName}"))) }) } }
+            "background" -> item { Panel {
+                Text("本机网关 · ${remote.local.summary}", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                if (remote.local.detail.isNotBlank()) Text(remote.local.detail)
+                if (remote.active?.local == false) Text("当前使用远端环境，连接状态与本机网关相互独立。")
+                Text("本机网关通过前台服务运行。系统省电策略可能中断服务，熄屏时无法保证持续运行。", lineHeight = 27.sp)
+                TextButton(text = "查看运行环境", onClick = { open("service") })
+                TextButton(text = "打开应用系统设置", onClick = {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:${context.packageName}")))
+                })
+            } }
             "shares" -> item { Panel { EmptyCopy("还没有分享链接", "本机笔记未上传，也未生成公开链接。接入分享服务后才能创建、查看和撤销链接。") } }
             "about" -> item { Panel { Text("✦ 小星", fontSize = 32.sp, fontWeight = FontWeight.Bold); Text("Hermes Android", fontSize = 18.sp); Caption("版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"); Text("一个安静、亲切的生活搭子。\n聊天、安排、记忆和灵感，都有自己的位置。", lineHeight = 28.sp); Caption("界面使用 COUI 2.1.0（Apache-2.0）\n本机已保存 ${notes.size} 条内容。\n可在运行环境中管理 Hermes 连接。") } }
             "support" -> item { Panel { EmptyCopy("反馈与支持", "项目尚未配置公开支持渠道。报告问题时，请附上版本号、复现步骤、预期结果和实际结果，不要附带密钥或私人笔记。"); TextButton(text = "分享诊断信息", onClick = { context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "小星 ${BuildConfig.VERSION_NAME}\nAndroid ${android.os.Build.VERSION.RELEASE}\n问题描述：\n复现步骤：\n预期结果：\n实际结果："), "分享诊断信息")) }) } }

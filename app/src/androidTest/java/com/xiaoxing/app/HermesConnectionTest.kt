@@ -95,6 +95,39 @@ class HermesConnectionTest {
         }
     }
 
+    @Test fun resolvingAnUnknownRunRequiresFreshConfirmationForEachGeneration() {
+        val server = ContractServer(unknown = true)
+        val app = instrumentation.targetContext.applicationContext as android.app.Application
+        val vm = onMain { HermesViewModel(app) }
+        val name = "unknown-${UUID.randomUUID()}"
+        try {
+            onMain {
+                vm.saveEnvironment(null, name, "http://127.0.0.1:${server.port}/p/mobile", "test-token", false)
+                vm.connect()
+            }
+            await { !vm.state.value.busy && vm.state.value.connected }
+            onMain { vm.send("hello") }
+            await { !vm.state.value.busy && vm.state.value.unknownRun != null }
+            val original = vm.state.value.unknownRun!!
+            assertFalse(vm.canSubmit())
+            server.generation.incrementAndGet()
+            onMain { vm.resolveUnknown(original) }
+            await { !vm.state.value.busy }
+            assertEquals(0, server.resolutions.get())
+            assertFalse(vm.canSubmit())
+            val latest = vm.state.value.unknownRun!!
+            assertNotEquals(original, latest)
+            onMain { vm.resolveUnknown(latest) }
+            await { !vm.state.value.busy && vm.state.value.runStatus == "cancelled" }
+            assertEquals(1, server.resolutions.get())
+            assertEquals(1, server.admissions.get())
+            assertTrue(vm.canSubmit())
+        } finally {
+            onMain { vm.state.value.environments.filter { it.name == name }.forEach { vm.remove(it.id) } }
+            server.close()
+        }
+    }
+
     private fun await(condition: () -> Boolean) {
         val end = System.currentTimeMillis() + 8000
         while(!condition() && System.currentTimeMillis() < end) Thread.sleep(25)
@@ -106,11 +139,13 @@ class HermesConnectionTest {
         return result!!.getOrThrow()
     }
 }
-private class ContractServer(private val dropAdmissionReply: Boolean = false, private val reject: Boolean = false) : AutoCloseable {
+private class ContractServer(private val dropAdmissionReply: Boolean = false, private val reject: Boolean = false, private val unknown: Boolean = false) : AutoCloseable {
     private val socket = ServerSocket(0)
     val port = socket.localPort
     val admissions = AtomicInteger()
     val stops = AtomicInteger()
+    val generation = AtomicInteger(1)
+    val resolutions = AtomicInteger()
     @Volatile var idempotencyKey = ""
     private val keys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val executor = Executors.newCachedThreadPool()
@@ -131,7 +166,7 @@ private class ContractServer(private val dropAdmissionReply: Boolean = false, pr
                     var type = "application/json"
                     val body = if(headers["authorization"] != "Bearer test-token") { code = 401; "{}" }
                     else when {
-                        path == "/p/mobile/v1/capabilities" -> """{"platform":"hermes-agent","features":{"run_submission":true,"run_stop":true,"run_events_sse":true,"runs_idempotency":{"supported":true,"durable":true,"retention_seconds":3600}},"endpoints":{"sessions":{}}}"""
+                        path == "/p/mobile/v1/capabilities" -> """{"platform":"hermes-agent","features":{"run_submission":true,"run_stop":true,"run_unknown_resolution":true,"run_events_sse":true,"runs_idempotency":{"supported":true,"durable":true,"retention_seconds":3600}},"endpoints":{"sessions":{}}}"""
                         path == "/p/mobile/health/detailed" -> """{"status":"ok"}"""
                         path.startsWith("/p/mobile/api/sessions?") -> """{"data":[]}"""
                         path == "/p/mobile/api/sessions" -> """{"session":{"id":"api-test"}}"""
@@ -143,9 +178,22 @@ private class ContractServer(private val dropAdmissionReply: Boolean = false, pr
                                 admissions.incrementAndGet()
                                 if(dropAdmissionReply) return@use
                             }
-                            code = 202; """{"run_id":"run-1","status":"running"}"""
+                            code = 202
+                            if (unknown) """{"run_id":"run-1","status":"unknown"}"""
+                            else """{"run_id":"run-1","status":"running"}"""
                         }
                         path.startsWith("/p/mobile/v1/runs/run-1/events") -> { type = "text/event-stream"; "id: 0\ndata: {\"event\":\"message.delta\",\"seq\":0,\"delta\":\"你好\"}\n\n" }
+                        path == "/p/mobile/v1/runs/run-1/resolve-unknown" -> {
+                            val payload = JSONObject(String(chars))
+                            if (payload.length() == 2 && payload.optString("admission_id") == "a1" &&
+                                payload.optInt("execution_generation") == generation.get()) resolutions.incrementAndGet()
+                            else code = 409
+                            "{}"
+                        }
+                        unknown && path == "/p/mobile/v1/runs/run-1" -> {
+                            val status = if (resolutions.get() == 0) "unknown" else "cancelled"
+                            """{"run_id":"run-1","status":"$status","admission_id":"a1","execution_generation":${generation.get()}}"""
+                        }
                         path == "/p/mobile/v1/runs/run-1/stop" -> { stops.incrementAndGet(); """{"status":"stopping"}""" }
                         path == "/p/mobile/v1/runs/run-1" -> """{"run_id":"run-1","status":"${if(stops.get() > 0) "cancelled" else "running"}"}"""
                         else -> { code = 404; "{}" }

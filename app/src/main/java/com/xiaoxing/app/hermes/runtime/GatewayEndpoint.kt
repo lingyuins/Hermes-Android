@@ -1,36 +1,11 @@
 package com.xiaoxing.app.hermes.runtime
 
-import java.io.File
-
-/**
- * PRoot 启动逻辑：argv 构建、健康检查、进程身份。进程创建与 /proc 读取由宿主注入，
- * 以便 JVM 单测覆盖全部决策路径。
- */
-object ProotLauncher {
+object GatewayEndpoint {
     const val PORT = 8642
     const val HOST = "127.0.0.1"
     const val MARKER_ENV = "XIAOXING_HERMES_GATEWAY_ID"
 
     class NotInstalled : IllegalStateException("运行时未安装")
-    class StartFailed(message: String) : IllegalStateException(message)
-
-    /** guest 命令行：PRoot 以私有 rootfs 为根，隔离 HOME，不挂载共享存储。
-     *  Termux proot 5.1.x 用短选项：-r rootfs、-b 绑定、-w 工作目录。
-     *  依赖已在构建阶段装好，网关保留 Android 应用 UID，避免触发 Hermes 的 root 启动保护。 */
-    fun prootArgv(layout: LocalRuntimeLayout, prootBinary: File, scriptInGuest: String, rootfs: File = layout.rootfs): List<String> {
-        require(prootBinary.isFile && prootBinary.canExecute()) { "proot binary missing or not executable" }
-        return listOf(
-            prootBinary.absolutePath,
-            "-r", rootfs.absolutePath,
-            "-b", "/dev",
-            "-b", "/proc",
-            // guest 内只暴露应用私有目录；不绑定共享存储、不绑定其他应用数据。
-            "-b", "${layout.home.absolutePath}:/home/xiaoxing",
-            "-b", "${layout.scripts.absolutePath}:/opt/xiaoxing",
-            "-w", "/home/xiaoxing",
-            "/bin/bash", "/opt/xiaoxing/$scriptInGuest",
-        )
-    }
 
     /** 环境变量注入：身份标记 + token 由环境而非命令行传递，/proc 读回时校验身份。 */
     fun env(token: String, marker: String): Map<String, String> = mapOf(
@@ -59,7 +34,7 @@ object ProotLauncher {
         return entries.any { it == "$MARKER_ENV=$marker" }
     }
 
-    /** 健康检查：HTTP GET /health 且 platform 为 hermes-agent 才算就绪。由调用方注入 HTTP。 */
+    /** 健康检查：HTTP GET /health 才算就绪。由调用方注入 HTTP。 */
     fun healthy(fetch: (path: String) -> Int): Boolean = try {
         fetch("/health") == 200
     } catch (_: Exception) {

@@ -12,7 +12,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 
 /** Android 的 UnixPath.relativize 对 "." 的处理和桌面 JDK 不同，需在设备上回归。 */
-class ProotLinkTest {
+class TermuxLinkTest {
     @Test fun termuxLibraryWithDotPrefixResolvesInItsOwnDirectory() {
         val prefix = "./data/data/com.termux/files/usr/lib"
         val bytes = ByteArrayOutputStream()

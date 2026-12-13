@@ -76,7 +76,7 @@ object TermuxRuntime {
             put("HOME", home.absolutePath)
             put("HERMES_HOME", layout.home.absolutePath)
             put("TMPDIR", tmp.absolutePath)
-            if (token != null) putAll(ProotLauncher.env(token, layout.markerValue))
+            if (token != null) putAll(GatewayEndpoint.env(token, layout.markerValue))
         }
         return builder.redirectErrorStream(true)
     }

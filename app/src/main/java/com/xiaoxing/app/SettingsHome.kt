@@ -91,7 +91,7 @@ internal fun SettingsHome(name: String, remote: HermesState, vm: AppViewModel, o
                         .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
                 }
                 DividerLine()
-                Setting(Icons.Outlined.BatterySaver, "后台服务与优化") { open("background") }
+                Setting(Icons.Outlined.BatterySaver, "后台服务与优化", remote.local.summary) { open("background") }
                 DividerLine()
                 Setting(Icons.Outlined.Link, "分享链接管理") { open("shares") }
             }

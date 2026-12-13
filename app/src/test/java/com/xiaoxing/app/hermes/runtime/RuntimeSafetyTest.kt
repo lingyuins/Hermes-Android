@@ -44,17 +44,15 @@ class RuntimeSafetyTest {
         layout.ensureDirs()
         val tx = RuntimeTransaction(layout)
         val config = temp.newFolder("config")
-        val proot = temp.newFolder("new-proot")
         val root = temp.newFolder("new-root")
         layout.rootfs.mkdirs()
         File(layout.rootfs, "old").writeText("old")
-        File(layout.proot, "old").writeText("old")
         File(layout.home, "config.yaml").writeText("old")
         File(config, "config.yaml").writeText("new")
         File(config, ".env").writeText("new")
         File(layout.home, "session").writeText("user")
         assertThrows(IllegalStateException::class.java) {
-            tx.activate(root, proot, config) {
+            tx.activate(root, config) {
                 assertTrue(tx.interrupted)
                 assertEquals("new", File(layout.home, ".env").readText())
                 error("failed validation")
@@ -62,7 +60,6 @@ class RuntimeSafetyTest {
         }
         assertFalse(tx.interrupted)
         assertEquals("old", File(layout.rootfs, "old").readText())
-        assertEquals("old", File(layout.proot, "old").readText())
         assertEquals("old", File(layout.home, "config.yaml").readText())
         assertFalse(File(layout.home, ".env").exists())
         assertEquals("user", File(layout.home, "session").readText())
@@ -76,9 +73,13 @@ class RuntimeSafetyTest {
         layout.rootfs.mkdirs()
         File(layout.home, "session").writeText("keep")
         Files.createSymbolicLink(File(layout.rootfs, "link").toPath(), layout.home.toPath())
-        File(layout.root, "activation.pending").writeText("replace\nkeep\nkeep\nkeep")
+        File(old.parentFile, "2").writeText("backup")
+        File(layout.home, ".env").writeText("partial")
+        File(layout.root, "activation.pending").writeText("replace\nkeep\nreplace\nnew")
         RuntimeTransaction(layout).recover()
         assertTrue(File(layout.rootfs, "old").exists())
+        assertEquals("backup", File(layout.home, "config.yaml").readText())
+        assertFalse(File(layout.home, ".env").exists())
         assertEquals("keep", File(layout.home, "session").readText())
     }
 

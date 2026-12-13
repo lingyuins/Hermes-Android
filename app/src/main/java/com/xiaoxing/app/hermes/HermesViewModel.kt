@@ -1,7 +1,6 @@
 package com.xiaoxing.app.hermes
 
 import android.app.Application
-import com.xiaoxing.app.BuildConfig
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.xiaoxing.app.hermes.runtime.GatewayStatus
@@ -37,7 +36,11 @@ data class HermesState(
     val streamTurn: String = "", val streamGap: Boolean = false,
     val hasOlderMessages: Boolean = false, val hasMoreSessions: Boolean = false,
     val sentPrompt: SentPrompt? = null,
-    val local: LocalRuntimeStatus = LocalRuntimeStatus())
+    val prompts: List<RunPrompt> = emptyList(), val unknownRun: UnknownRun? = null,
+    val local: LocalRuntimeStatus = LocalRuntimeStatus()) {
+    val schedulerUnavailable: Boolean
+        get() = active?.local == true && (local.phase != LocalPhase.Running || local.apiOnly)
+}
 
 class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private val store = EnvironmentStore(app)
@@ -302,7 +305,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         val result = request(client, "GET", "api/sessions?limit=50&offset=$offset$source")
         val data = result.optJSONArray("sessions") ?: result.optJSONArray("data") ?: JSONArray()
         val list = rows(data) { row -> RemoteRow(row.optString("id", row.optString("session_id")),
-            row.optString("title").ifBlank { row.optString("id", row.optString("session_id")) }, row.optString("source")) }
+            (row.opt("title") as? String).orEmpty().ifBlank { row.optString("id", row.optString("session_id")) }, row.optString("source")) }
         sessionOffset = offset
         change { it.copy(sessions = if (more) (it.sessions + list).distinctBy { row -> row.id } else list,
             hasMoreSessions = list.size == 50) }
@@ -311,20 +314,22 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private fun clearSession() {
         messageOffset = 0
         change { it.copy(sentPrompt = null, messages = emptyList(), runtimeSessionId = "", runId = "", runStatus = "", output = "", lastSeq = -1,
-            replayEpoch = "", approval = null, events = emptyList(), hasOlderMessages = false, segmentOffsets = emptyMap(), streamTurn = "", streamGap = false) }
+            replayEpoch = "", approval = null, prompts = emptyList(), unknownRun = null, events = emptyList(), hasOlderMessages = false, segmentOffsets = emptyMap(), streamTurn = "", streamGap = false) }
     }
-    private suspend fun createSession(client: RemoteConnection, title: String) {
-        val result = if (client.dashboard != null) rpc(client, "session.create", JSONObject().put("source", "tui"))
-            else request(client, "POST", "api/sessions", JSONObject().put("title", title)).getJSONObject("session")
+    private suspend fun createSession(client: RemoteConnection) {
+        val epoch = generation
+        val result = withContext(Dispatchers.IO) { client.createSession() }
+        checkCurrent(epoch)
+        val id = listOf("stored_session_id", "session_id", "id")
+            .firstNotNullOfOrNull { key -> (result.opt(key) as? String)?.takeIf { it.isNotBlank() } }
+        requireNotNull(id) { "服务未返回会话身份" }
         clearSession()
-        change { it.copy(sessionId = result.optString("stored_session_id").ifBlank { result.optString("session_id", result.optString("id")) },
-            runtimeSessionId = result.optString("session_id")) }
-        require(mutable.value.sessionId.isNotBlank()) { "服务未返回会话身份" }
+        change { it.copy(sessionId = id, runtimeSessionId = (result.opt("session_id") as? String).orEmpty()) }
         persist()
     }
     fun newSession() = action { client ->
         require(mutable.value.taskSettled) { "请先处理当前任务" }
-        persist(); stopObserver(); createSession(client, "小星对话"); loadSessions(client, false)
+        persist(); stopObserver(); createSession(client); loadSessions(client, false)
     }
     fun openSession(id: String) = action { client ->
         require(mutable.value.taskSettled) { "请先处理当前任务" }
@@ -365,7 +370,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         require("run_submission" in mutable.value.features) { "此 Hermes 不支持提交任务" }
         require(mutable.value.taskSettled && pendingBody == null) { "当前任务尚未确认，请恢复或停止" }
         require(text.isNotBlank()) { "消息不能为空" }
-        if (mutable.value.sessionId.isBlank()) createSession(client, text.take(40))
+        if (mutable.value.sessionId.isBlank()) createSession(client)
         val body = JSONObject().put("input", text).put("session_id", mutable.value.sessionId)
         if (mutable.value.selectedModel.isNotBlank()) body.put("model", mutable.value.selectedModel).put("provider", mutable.value.selectedProvider)
         val before = mutable.value
@@ -373,7 +378,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         admission = if (client.dashboard == null) SubmissionPolicy.record(retention, client.submissionScope,
             System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime()) else null
         change { it.copy(sentPrompt = SentPrompt(text, it.messages.lastOrNull()?.id),
-            pending = true, runId = "", runStatus = "submitting", output = "",
+            pending = true, runId = "", runStatus = "submitting", output = "", prompts = emptyList(), unknownRun = null,
             lastSeq = if (client.dashboard == null) -1 else it.lastSeq,
             draft = "", events = emptyList(), segmentOffsets = emptyMap(), streamTurn = "", streamGap = false) }
         try {
@@ -460,10 +465,46 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
     private suspend fun refreshRun(client: RemoteConnection) {
         val result = request(client, "GET", "v1/runs/${HermesApi.segment(mutable.value.runId)}")
-        change { it.copy(runStatus = result.optString("status", "unknown"), output = result.optString("output", it.output),
-            approval = result.optJSONObject("approval")?.toString()) }
-        persist(); if (!running()) loadMessages(client)
+        change { it.withRunSnapshot(result) }
+        persist()
+        if (!running()) loadMessages(client)
     }
+
+    fun resolveUnknown(expected: UnknownRun) = action { client ->
+        val before = mutable.value
+        require(client.dashboard == null && before.canResolveUnknown && before.unknownRun == expected)
+        stopObserver()
+        val path = "v1/runs/${HermesApi.segment(expected.runId)}"
+        val latest = request(client, "GET", path)
+        change { it.withRunSnapshot(latest) }
+        persist()
+        if (!mutable.value.canResolveUnknown || mutable.value.unknownRun != expected) {
+            if (running()) observe() else loadMessages(client)
+            error("任务状态已变化，未提交确认。请检查最新状态。")
+        }
+        request(client, "POST", "$path/resolve-unknown", expected.body())
+        refreshRun(client)
+        if (running()) observe()
+    }
+
+    fun answerPrompt(prompt: RunPrompt, value: String) = action { client ->
+        val state = mutable.value
+        require(client.dashboard == null && state.connected && prompt in state.prompts && running()) {
+            "请求已变化，请恢复任务状态"
+        }
+        val body = prompt.body(value)
+        val epoch = generation
+        stopObserver()
+        try {
+            require(prompt in mutable.value.prompts) { "请求已失效，请恢复任务状态" }
+            request(client, "POST", "v1/runs/${HermesApi.segment(state.runId)}/${prompt.kind}", body)
+            change { it.copy(prompts = it.prompts - prompt) }
+            refreshRun(client)
+        } finally {
+            if (epoch == generation && running()) observe()
+        }
+    }
+
     private fun observe() {
         observer?.cancel(); streamApi?.close()
         val epoch = generation
@@ -489,6 +530,15 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) {
                     checkCurrent(epoch); persist(); failures++
+                    // A restarted gateway can still have a durable run but no matching SSE stream.
+                    try {
+                        refreshRun(captured)
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        checkCurrent(epoch)
+                    }
+                    if (!running()) break
                     change { it.copy(status = "事件连接中断，正在恢复原任务（$failures/5）") }
                     if (failures >= 5) { change { it.copy(error = "无法恢复事件连接。任务可能仍在执行，请恢复原任务，勿重复发送。") }; break }
                 } finally { captured.close(); if (streamApi === captured) streamApi = null }
@@ -647,6 +697,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             "${row.optString("schedule_display")}\n${row.optString("prompt")}\n状态：${row.optString("last_status")}\n下次：${row.optString("next_run_at")}", row.optBoolean("enabled")) }) }
     }
     fun jobAction(id: String, operation: String) = action { client ->
+        require(!mutable.value.schedulerUnavailable || operation in setOf("pause", "delete")) { "本机调度服务未运行" }
         require(operation in setOf("pause", "resume", "run", "delete"))
         val root = if (client.dashboard != null) "api/cron/jobs" else "api/jobs"
         val verb = if (operation == "run" && client.dashboard != null) "trigger" else operation
@@ -655,6 +706,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         loadJobs(client)
     }
     fun createJob(name: String, schedule: String, prompt: String) = action { client ->
+        require(!mutable.value.schedulerUnavailable) { "本机调度服务未运行" }
         require(name.isNotBlank() && schedule.isNotBlank() && prompt.isNotBlank()) { "请填写名称、时间表达式和任务" }
         request(client, "POST", if (client.dashboard != null) "api/cron/jobs" else "api/jobs",
             JSONObject().put("name", name).put("schedule", schedule).put("prompt", prompt).put("deliver", "local"))
@@ -687,9 +739,10 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                     current.advance(status.phase, status.detail).appendLog("${status.phase.label} · ${status.detail}")
                 LocalPhase.Starting -> current.copy(runtimeVersion = runCatching { engine.installedVersion() }.getOrDefault(""))
                     .advance(LocalPhase.Starting, status.detail.ifBlank { "启动网关" })
-                LocalPhase.Running -> current.advance(LocalPhase.Running,
-                    if (engine.apiOnly()) "API 兼容模式，仅提供本机 API，不运行定时调度和消息平台"
+                LocalPhase.Running -> current.copy(apiOnly = engine.apiOnly()).let { running ->
+                    running.advance(LocalPhase.Running, if (running.apiOnly) "API 兼容模式，仅提供本机 API，不运行定时调度和消息平台"
                     else status.detail.ifBlank { "就绪" })
+                }
                 LocalPhase.Stopping -> current.advance(LocalPhase.Stopping, status.detail.ifBlank { "正在停止" })
                 LocalPhase.WaitingModel ->
                     if (status.running) current
@@ -703,7 +756,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             detach()
             change { it.copy(connected = false, busy = false, features = emptySet(), status = status.error ?: "本机网关未连接") }
         }
-        if (BuildConfig.EMBEDDED_TERMUX && status.phase == LocalPhase.Running &&
+        if (status.phase == LocalPhase.Running &&
             mutable.value.active?.local == true && !mutable.value.connected && !mutable.value.busy) connect()
     }
 

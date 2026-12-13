@@ -11,17 +11,20 @@ import java.nio.file.attribute.BasicFileAttributes
 internal class RuntimeTransaction(private val layout: LocalRuntimeLayout) {
     private val journal = File(layout.root, "activation.pending")
     private val backups = File(layout.root, "activation.previous")
-    private val targets = listOf(layout.rootfs, layout.proot, File(layout.home, "config.yaml"), File(layout.home, ".env"))
+    private val targets = listOf(layout.rootfs, File(layout.home, "config.yaml"), File(layout.home, ".env"))
     val interrupted: Boolean get() = journal.exists()
 
     fun recover() {
         if (interrupted) {
             val plan = journal.readLines()
-            check(plan.size == targets.size)
+            // Earlier native installs reserved slot 1. Keep the original backup indices on recovery.
+            val legacy = plan.size == 4 && plan[1] == "keep"
+            check(legacy || plan.size == targets.size)
             for (index in targets.indices.reversed()) {
                 val target = targets[index]
-                val old = File(backups, index.toString())
-                when (plan[index]) {
+                val slot = if (legacy && index > 0) index + 1 else index
+                val old = File(backups, slot.toString())
+                when (plan[slot]) {
                     "replace" -> if (old.exists()) {
                         removeTree(target)
                         check(old.renameTo(target)) { "无法恢复 ${target.name}" }
@@ -36,9 +39,9 @@ internal class RuntimeTransaction(private val layout: LocalRuntimeLayout) {
         removeTree(backups)
     }
 
-    fun activate(rootfs: File?, proot: File?, config: File, verify: () -> Unit) {
+    fun activate(rootfs: File?, config: File, verify: () -> Unit) {
         check(!interrupted)
-        val candidates = listOf(rootfs, proot, File(config, "config.yaml"), File(config, ".env"))
+        val candidates = listOf(rootfs, File(config, "config.yaml"), File(config, ".env"))
         val plan = targets.mapIndexed { index, target ->
             when {
                 candidates[index] == null -> "keep"

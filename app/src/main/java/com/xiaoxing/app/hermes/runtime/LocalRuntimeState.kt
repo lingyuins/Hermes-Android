@@ -14,7 +14,7 @@ enum class LocalPhase(val label: String) {
     Verifying("校验"),
     Extracting("解压"),
     InstallingHermes("安装 Hermes"),
-    WaitingModel("等待模型配置"),
+    WaitingModel("已安装，未运行"),
     Starting("启动中"),
     Running("运行中"),
     Stopping("停止中"),
@@ -28,7 +28,11 @@ data class LocalRuntimeStatus(
     /** 受限日志尾部（最多 [MAX_LOG_LINES] 行，已脱敏）。 */
     val log: List<String> = emptyList(),
     val runtimeVersion: String = "",
+    val apiOnly: Boolean = false,
 ) {
+    val summary: String
+        get() = if (phase == LocalPhase.Running && apiOnly) "运行中 · API 兼容模式" else phase.label
+
     val busy: Boolean
         get() = phase in setOf(
             LocalPhase.Downloading, LocalPhase.Verifying, LocalPhase.Extracting,
@@ -37,12 +41,12 @@ data class LocalRuntimeStatus(
 
     fun advance(phase: LocalPhase, detail: String = ""): LocalRuntimeStatus {
         require(phase != LocalPhase.Failed) { "use fail() for failures" }
-        return copy(phase = phase, detail = detail)
+        return copy(phase = phase, detail = detail, apiOnly = phase == LocalPhase.Running && apiOnly)
     }
 
     fun fail(reason: String): LocalRuntimeStatus {
         require(reason.isNotBlank())
-        return copy(phase = LocalPhase.Failed, detail = reason.take(500))
+        return copy(phase = LocalPhase.Failed, detail = reason.take(500), apiOnly = false)
     }
 
     fun appendLog(line: String): LocalRuntimeStatus =
@@ -61,22 +65,15 @@ class LocalRuntimeLayout(baseDir: File) {
     val root: File = File(baseDir, "hermes-runtime")
     val staging: File = File(root, "staging")
     val rootfs: File = File(root, "rootfs")
-    val backup: File = File(root, "rootfs.backup")
-    val proot: File = File(root, "proot")
-    val tools: File = File(root, "tools")
-    val scripts: File = File(root, "scripts")
     val home: File = File(root, "home")
     val logs: File = File(root, "logs")
     val lock: File = File(root, "install.lock")
     val pidFile: File = File(root, "gateway.pid")
     val markerValue: String = "xiaoxing-hermes-gateway"
 
-    /** host 侧 proot 的可写临时目录（ELF 加载）。 */
-    fun prootTmp(): File = File(root, "proot-tmp")
-
     fun installedMarker(): File = File(rootfs, ".xiaoxing-installed")
 
     fun ensureDirs() {
-        logs.mkdirs(); home.mkdirs(); scripts.mkdirs(); tools.mkdirs(); proot.mkdirs()
+        logs.mkdirs(); home.mkdirs()
     }
 }

@@ -39,7 +39,7 @@ class HermesRuntimeService : Service() {
             },
             publish = ::onStatus,
             onUnexpectedExit = { finishStop(runningStartId) },
-            healthTimeoutMs = if (com.xiaoxing.app.BuildConfig.EMBEDDED_TERMUX) 180_000 else 60_000,
+            healthTimeoutMs = 180_000,
         )
     }
 
@@ -122,7 +122,7 @@ class HermesRuntimeService : Service() {
     }
 
     private fun notificationText(status: GatewayStatus): String = when (status.phase) {
-        LocalPhase.Running -> "Hermes 就绪 · ${ProotLauncher.HOST}:${ProotLauncher.PORT}"
+        LocalPhase.Running -> "Hermes 就绪 · ${GatewayEndpoint.HOST}:${GatewayEndpoint.PORT}"
         LocalPhase.Starting -> "正在启动：${status.detail.ifBlank { "启动网关" }.take(40)}"
         LocalPhase.Stopping -> "正在停止本机 Hermes"
         LocalPhase.Failed -> "启动失败：${(status.error ?: status.detail).take(60)}"

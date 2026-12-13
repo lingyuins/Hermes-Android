@@ -19,6 +19,11 @@ internal class RemoteConnection(
         api?.request(method, "/" + path.trimStart('/'), body, key)
             ?: dashboard!!.request(method, path, body)
 
+    // Server titles must be unique. Never use a fixed label or the first message as a title.
+    fun createSession(): JSONObject = if (dashboard != null) {
+        rpc("session.create", JSONObject().put("source", "tui"))
+    } else request("POST", "api/sessions", JSONObject()).getJSONObject("session")
+
     fun rpc(method: String, params: JSONObject = JSONObject()): JSONObject = dashboard!!.rpc(method, params)
     fun stream(run: String, seq: Long, event: (String, JSONObject) -> Unit) = api!!.stream(run, seq, event)
     override fun close() { api?.close(); dashboard?.close() }

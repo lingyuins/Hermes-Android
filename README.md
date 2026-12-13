@@ -13,9 +13,9 @@
 
 APK：`app/build/outputs/apk/debug/app-debug.apk`。
 
-## 方案 B · Termux 原生测试版
+## 手机本机 Hermes
 
-`com.xiaoxing.app.nativebeta` 与默认版本独立安装。仅支持 ARM64，沿用 targetSdk 28 的侧载模式。原生版使用 Termux 的 Bash 5.3.20 和 Hermes 0.23.6 canary（20261204T064749Z）自带的 Bionic Python、Node 和动态库。该版本只提供 Hermes 所需的精简环境，没有完整的 Termux 终端、apt 或 Ubuntu。原有 PRoot 版本仍是无参数构建的默认目标。两个版本不能同时占用 8642 端口。
+默认构建为 Termux 原生版（`com.xiaoxing.app.nativebeta`），仅支持 ARM64。使用 Termux Bash 5.3.20 与 Hermes 0.23.6 canary（20261204T064749Z）自带的 Bionic Python、Node 和动态库，无需另装 Termux。targetSdk 28 仅适合直接分发 APK。原生版沿用原包名和数据目录，其他包名下的笔记与密钥不会自动迁移。不同安装不能同时占用本机 8642 端口。
 
 在“运行环境”点“一键安装并启动”。首次安装请预留至少 1.5 GB 空间。安装由前台服务执行，离开页面后仍会继续。启动后配置模型提供商、模型和密钥，重启本机网关。离线版只免去运行时下载，云端模型需要网络。出现故障时可在“诊断日志”查看自检及网关输出。测试版避免使用生产密钥，卸载会删除此包名下的数据。
 
@@ -26,7 +26,7 @@ APK：`app/build/outputs/apk/debug/app-debug.apk`。
 轻量版在手机上下载两个固定版本的包并核对 SHA-256。
 
 ```bash
-bash gradlew -PembeddedTermux=true :app:assembleDebug
+bash gradlew :app:assembleDebug
 ```
 
 离线版将相同的两个包原样放入 APK。请使用独立的空目录作为输入，避免额外打包无关文件。以下命令会运行真实归档解压测试，未设置 TERMUX_TEST_ASSETS 时该项测试跳过。
@@ -34,14 +34,16 @@ bash gradlew -PembeddedTermux=true :app:assembleDebug
 ```bash
 export TERMUX_TEST_ASSETS="$(mktemp -d)"
 bash scripts/termux-assets.sh "$TERMUX_TEST_ASSETS"
-bash gradlew -PembeddedTermux=true -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:testDebugUnitTest :app:assembleDebug
+bash gradlew -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:testDebugUnitTest :app:assembleDebug
 ```
 
 启动脚本位于 `app/src/main/assets/termux-hermes.sh`。安装器重定位 venv，执行 Bash、Python、TLS、SQLite、aiohttp 与 Hermes 导入自检，通过后才切换目录。前台服务启动网关并等待本机健康检查，令牌通过环境变量传递。更新运行时时需同步更新 TermuxRuntime 的包校验值、配置版本、Python 路径和下载脚本。
 
 ### 安装恢复与网关诊断
 
-安装前按剩余下载量和解压需求检查可用空间。已知长度的归档支持断点续传，服务端忽略续传请求时会重新下载。安装程序将运行时、PRoot（若有）和 Hermes 用户配置一起切换，验证失败会回滚。切换过程中若应用被强制终止，请重新点安装，程序会先按恢复记录处理未完成的切换。
+托管实例固定使用 `http://127.0.0.1:8642`。设置中的“后台服务与优化”显示本机网关状态，即使当前聊天已切换到远端。API 兼容模式下不提供本机定时任务创建、恢复和立即执行。Android 省电策略可能中断后台服务。
+
+安装前按剩余下载量和解压需求检查可用空间。已知长度的归档支持断点续传，服务端忽略续传请求时会重新下载。安装程序将运行时和 Hermes 用户配置一起切换，验证失败会回滚。切换过程中若应用被强制终止，请重新点安装，程序会先按恢复记录处理未完成的切换。
 
 网关运行期间持续检查进程，并定期请求本机健康接口。进程退出或连续三轮健康检查失败时，应用断开本机连接并显示原因，用户可手动重试。网关日志与自检日志分别保留当前文件和上一份，每份限 1 MiB。页面仅读取各文件末尾最多 64 KiB。
 
@@ -63,7 +65,7 @@ bash gradlew -PembeddedTermux=true -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:tes
 
 数据默认从空白状态开始，不把原型中的个人资料、订阅权益或新闻当作真实数据。笔记通过 `NotebookRepository` 隔离存储实现，当前保存于应用私有目录，不自动上传；卸载会删除本机数据。关闭系统备份，避免未经明确选择上传私人记录。
 
-同包名升级时，首次成功读取旧笔记后，应用将笔记写入私有 JSON 文件并保留旧数据。保存时使用临时文件原子替换，保留一份备份。读取失败时禁止写入，可重试读取或从已有备份恢复。恢复前会另存损坏的原文件。
+同包名升级时，首次成功读取旧笔记后，应用将笔记写入私有 JSON 文件并保留旧数据。保存时使用临时文件原子替换，保留一份备份。笔记和本机消息写入成功后才关闭编辑页或清空草稿，写入失败可直接重试。读取失败时禁止写入，可重试读取或从已有备份恢复。恢复前会另存损坏的原文件。
 
 ## 连接远端 Hermes
 
@@ -74,17 +76,9 @@ bash gradlew -PembeddedTermux=true -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:tes
 
 两种模式均要求 HTTPS，只有字面回环地址允许 HTTP。会话历史、消息草稿和运行恢复状态按“连接环境 + Hermes Profile”隔离；聊天历史加密后保存在应用私有目录。切换服务器或 Profile 时不会混用身份或笔记，不会自动重放 Dashboard 的消息提交。Dashboard 提交结果不确定时，只能恢复原会话并核实服务端状态；API Server 若在首次提交时明确拒绝请求（例如 HTTP 400），应用会解除锁定并恢复草稿。超时或未收到任务编号时，先核实原会话。只有原连接身份保持一致、服务器仍支持持久幂等键且保护期充足，才允许使用原键重试。手动解除锁定不会再发消息，也不会取消服务器上的任务。断网不代表服务端任务已停止。
 
+API Server 新会话由服务端分配身份，重复提问不会再提交相同标题。支持会话控制的网关会在聊天中显示待审批操作和补充问题，重连时从任务状态重新获取。已有任务编号但服务端报告执行结果未知时，先检查历史。若服务端支持，可在“处理未知任务”中确认标记中断。客户端会重新核对任务编号、受理编号和执行批次，任一变化均停止确认。此操作不会重发原消息或撤销已发生的操作，后续排队任务可能继续。
+
 模型选项、技能与定时任务从当前服务器刷新。接口不支持或权限不足会明确报告，不退回模拟数据。Dashboard 模式使用 WebSocket 处理实时聊天、审批和重连事件；API Server 模式继续使用 Runs API 与 SSE。长期记忆管理、账号计费、实时语音对话、应用授权、设备配对、公开分享与手机推送尚未接入；本地记忆笔记不会自动上传。
-
-## 手机本机 Hermes
-
-小星内置 Linux 运行环境（PRoot + Ubuntu 24.04），无需安装 Termux。在运行环境页添加本机环境，点击“安装并启动”下载带固定 Hermes 与完整 Python 依赖的预制 rootfs，经 SHA-256 校验和文件完整性检查后激活；不在手机上运行 apt/dpkg。首次下载体积以发布包为准，已安装时直接启动，不自动升级。
-
-托管实例固定使用 `http://127.0.0.1:8642`，配置和数据在应用私有目录，不影响系统其他应用。模型登录或 API Key 需本人提供；可通过“配置模型提供商”填写。Android 可能回收后台进程，不能保证熄屏定时任务；需要可靠自动执行时使用远端常驻实例。本机运行 Agent 也不等于离线模型推理。
-
-**构建边界**：本机运行将 targetSdk 降至 28，以允许 PRoot 从应用私有目录执行 guest 文件；这意味着当前构建按直接 APK 分发，不适合 Google Play 上架。x86_64 模拟器不能证明 ARM64 真机兼容；真实 arm64 设备验证缺失时仅报告模拟器覆盖。
-
-预制运行时由 `.github/workflows/build-runtime-release.yml` 手动构建。工作流为 arm64-v8a 与 x86_64 生成独立 rootfs，计算摘要，将当前仓库的 Release 下载地址和摘要写入 APK 的 runtime manifest，再发布 APK 与归档。开发源码中的 manifest 不绑定未发布的预制包；直接本地构建的 APK 会明确报告尚未绑定预制 rootfs，不回退到设备端 apt/dpkg。首次分发前须在实际 GitHub 仓库运行该工作流并验证产物。
 
 ## 结构
 
@@ -92,8 +86,8 @@ bash gradlew -PembeddedTermux=true -PtermuxAssets="$TERMUX_TEST_ASSETS" :app:tes
 - `AppViewModel.kt`：界面状态与串行持久化操作。
 - `data/Notebook.kt`：数据模型、存储接口、本地实现与检索。
 - `hermes/`：API Server HTTP/SSE 与 Dashboard REST/WebSocket 协议、安全环境和会话 Cookie 存储、按环境/Profile 隔离的加密聊天历史与运行状态、COUI 连接页面。
-- `hermes/runtime/`：本机运行时：manifest 解析、下载/校验/解压（`RuntimeInstaller`、`ArchiveSupport`）、guest 脚本（`GuestScripts`）、PRoot 启动（`ProotLauncher`）、Android 引擎与前台服务（`LocalRuntimeEngine`、`HermesRuntimeService`）、状态机（`LocalRuntimeState`）。
-- `src/main/assets/runtime-manifest.json`：固定的运行时清单（版本、ABI、SHA-256、下载源）。
+- `hermes/runtime/` 包含原生包版本与校验值、安装事务、进程管理和前台服务。
+- `app/src/main/assets/` 包含启动脚本与兼容模式网关。
 - `src/androidTest`：设备上的笔记、本机运行时、API Server 与 Dashboard/ViewModel 集成回归检查。
 
 COUI：<https://github.com/suqi8/coui>，Apache-2.0。

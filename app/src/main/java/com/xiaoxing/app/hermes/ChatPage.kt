@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -44,7 +45,7 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
         if (local) notes.filter { it.kind == NoteKind.MESSAGE }.asReversed() else emptyList()
     }
     val tail = state.chatTail()
-    val hasTask = state.pending || state.approval != null || state.runId.isNotEmpty() ||
+    val hasTask = state.pending || state.prompts.isNotEmpty() || state.approval != null || state.runId.isNotEmpty() ||
         state.active?.protocol == ConnectionProtocol.DASHBOARD && state.sessionId.isNotEmpty() &&
             (state.runStatus.isNotBlank() && state.runStatus != "completed" || state.events.isNotEmpty())
     val empty = records.isEmpty() && state.messages.isEmpty() && tail.prompt == null && tail.reply == null && !hasTask
@@ -207,7 +208,7 @@ private fun TaskPanel(state: HermesState, vm: HermesViewModel) {
     val c = COUITheme.colorScheme
     val dashboard = state.active?.protocol == ConnectionProtocol.DASHBOARD
     val uncertain = state.runStatus == "unknown" || state.pending && !state.busy
-    val progress = !uncertain && state.connected && vm.running() && state.approval == null &&
+    val progress = !uncertain && state.connected && vm.running() && state.prompts.isEmpty() && state.approval == null &&
         state.runStatus != "waiting_for_approval"
     var details by remember(state.runId, state.streamTurn) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -248,9 +249,28 @@ private fun TaskPanel(state: HermesState, vm: HermesViewModel) {
             }
             if (state.runStatus == "unknown" && !state.pending) {
                 Text("执行结果不确定，请先核实原任务，避免重复提交。", color = c.labelPrimary)
+                val target = state.unknownRun
+                if (state.canResolveUnknown && target != null) {
+                    var confirming by remember(target) { mutableStateOf(false) }
+                    if (confirming) {
+                        Text("确认后服务端会将本次执行标为中断，后续排队任务可能继续。已产生的操作不会撤销。")
+                        TextButton(text = "我已核实，标记中断且不重发", enabled = !state.busy,
+                            onClick = { confirming = false; vm.resolveUnknown(target) })
+                        TextButton(text = "取消", onClick = { confirming = false })
+                    } else TextButton(text = "处理未知任务", enabled = !state.busy, onClick = { confirming = true })
+                } else if (!dashboard && state.connected) {
+                    Text("无法确认本次执行的身份或服务端不支持处理，请在 Hermes 上核实后刷新。")
+                }
             }
         }
         state.approval?.let { ApprovalCard(it, state, vm) }
+        state.prompts.forEach { prompt ->
+            key(state.runId, prompt.id, prompt.generation) {
+                val enabled = state.connected && !state.busy
+                if (prompt.kind == "clarify") ClarifyCard(prompt, enabled) { vm.answerPrompt(prompt, it) }
+                else ApprovalActions(prompt.text, prompt.choices, enabled) { vm.answerPrompt(prompt, it) }
+            }
+        }
     }
 }
 
@@ -268,13 +288,43 @@ private fun ApprovalCard(raw: String, state: HermesState, vm: HermesViewModel) {
     val allowed = List(choices?.length() ?: 0) { choices?.optString(it) }
     val requestKey = if (state.active?.protocol == ConnectionProtocol.DASHBOARD) "rpc_id" else "request_id"
     val enabled = !state.busy && state.connected && !approval.isNull(requestKey) && approval.optString(requestKey).isNotBlank()
+    ApprovalActions(description, allowed.filterNotNull(), enabled) { vm.approve(it) }
+}
+
+@Composable
+private fun ApprovalActions(description: String, allowed: List<String>, enabled: Boolean, respond: (String) -> Unit) {
+    val c = COUITheme.colorScheme
     Column(Modifier.fillMaxWidth().background(c.cardBackground, RoundedCornerShape(18.dp)).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("需要你确认工具操作", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
         SelectionContainer { Text(description.ifBlank { "未提供操作说明" }) }
         Text("这项操作来自远端。请核对内容和影响后再授权。", fontSize = 14.sp, color = c.labelSecondary)
         TextButton(text = "仅允许这一次", enabled = enabled && "once" in allowed && description.isNotBlank(),
-            onClick = { vm.approve("once") })
-        TextButton(text = "拒绝操作", enabled = enabled && "deny" in allowed, onClick = { vm.approve("deny") })
+            onClick = { respond("once") })
+        TextButton(text = "拒绝操作", enabled = enabled && "deny" in allowed, onClick = { respond("deny") })
+    }
+}
+
+@Composable
+private fun ClarifyCard(prompt: RunPrompt, enabled: Boolean, respond: (String) -> Unit) {
+    var answer by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
+    Column(Modifier.fillMaxWidth().background(COUITheme.colorScheme.cardBackground, RoundedCornerShape(18.dp))
+        .padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(prompt.text.ifBlank { "请补充信息" }, fontWeight = FontWeight.SemiBold)
+        if (prompt.multiple) Text("可选择多项，提交前可以修改回答。", fontSize = 13.sp)
+        prompt.choices.forEach { choice ->
+            val selected = choice in answer.lines()
+            TextButton(text = if (selected) "✓ $choice" else choice, enabled = enabled, onClick = {
+                answer = when {
+                    !prompt.multiple -> choice
+                    selected -> answer.lines().filterNot { it == choice }.joinToString("\n")
+                    else -> listOf(answer, choice).filter { it.isNotBlank() }.joinToString("\n")
+                }
+            })
+        }
+        OutlinedTextField(value = answer, onValueChange = { answer = it }, enabled = enabled,
+            modifier = Modifier.fillMaxWidth(), label = { Text("补充回答") }, maxLines = 5)
+        TextButton(text = "提交回答", enabled = enabled && answer.isNotBlank(), onClick = { respond(answer.trim()) })
+        TextButton(text = "跳过这个问题", enabled = enabled, onClick = { respond("") })
     }
 }

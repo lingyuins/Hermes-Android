@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * GatewayLifecycle 的确定性行为测试：fake Process + latch，不依赖 Android 或真实 PRoot。
+ * GatewayLifecycle 的确定性行为测试：fake Process + latch，不依赖 Android 或真实 网关。
  */
 class GatewayLifecycleTest {
     private val token = "0123456789abcdef0123456789abcdef"
@@ -260,7 +260,7 @@ class GatewayLifecycleTest {
         override fun startGateway(token: String, report: (String) -> Unit): Process {
             events += "start"
             startFailure?.let { throw it }
-            report("启动 PRoot 进程")
+            report("启动 网关 进程")
             return FakeProcess(events, "p${processes.size}").also { processes += it }
         }
 

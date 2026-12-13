@@ -11,11 +11,9 @@ import java.io.FileOutputStream
 import java.io.InputStream
 
 /**
- * 解压下载的运行时归档。只支持 manifest 用到的格式：
- * Ubuntu base（tar.gz）、Hermes 工具链（tar.gz / tar.xz）、PRoot 依赖（.deb）。
- *
+ * 解压 Termux 的 .deb 包及其数据归档。
  * 安全边界：拒绝绝对路径、`..` 穿越、符号链接与硬链接逃逸；普通文件限制单文件大小，
- * 特殊条目（设备节点等）一律跳过——PRoot guest 不需要它们。
+ * 特殊条目（设备节点等）一律跳过。
  */
 object ArchiveSupport {
     private const val MAX_ENTRY_BYTES: Long = 512L * 1024 * 1024

@@ -68,7 +68,7 @@ class TermuxRuntimeTest {
             File("src/main/assets/termux-gateway.py").readText())
         TermuxRuntime.relocate(dir, layout.rootfs)
         val config = tempConfig(layout)
-        RuntimeTransaction(layout).activate(dir, null, config) {
+        RuntimeTransaction(layout).activate(dir, config) {
             assertTrue(TermuxRuntime.ready(layout.rootfs))
             assertTrue(File(layout.home, ".env").readText().contains("API_SERVER_HOST=127.0.0.1"))
         }

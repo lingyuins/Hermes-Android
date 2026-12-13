@@ -52,7 +52,7 @@ fun HermesConnectionPage(vm: HermesViewModel) {
             if(confirmDelete == env.id) { Text("仅移除本机连接配置，不删除服务器数据。"); TextButton(text = "确认移除", onClick = { vm.remove(env.id); confirmDelete = null }) }
         } }
         item { TextButton(text = "添加远端环境", enabled = !state.busy, onClick = { editId = null; name = "我的 Hermes"; base = "https://"; token = ""; local = false; protocolName = ConnectionProtocol.API_SERVER.name; editing = true }, modifier = Modifier.fillMaxWidth()) }
-        if (BuildConfig.EMBEDDED_TERMUX && state.environments.none { it.local }) item { RemotePanel {
+        if (state.environments.none { it.local }) item { RemotePanel {
             Text("本机 Hermes · Termux 原生版", fontSize = 20.sp)
             Text(if (BuildConfig.OFFLINE_TERMUX) "已内置 ARM64 运行时，无需另装 Termux。" else "首次联网下载约 198 MB，无需另装 Termux。")
             Text("请预留 1.5 GB 空间，安装时可以离开此页面。使用在线模型仍需网络和密钥。", fontSize = 13.sp)
@@ -62,11 +62,6 @@ fun HermesConnectionPage(vm: HermesViewModel) {
                 if (vm.state.value.active?.local == true && vm.state.value.local.phase == LocalPhase.NotInstalled) vm.localInstall()
             })
         } }
-        if (!BuildConfig.EMBEDDED_TERMUX) item { TextButton(text = "添加本机环境", enabled = !state.busy, onClick = {
-            editId = null; name = "手机上的 Hermes"; base = LOCAL_HERMES_BASE; local = true
-            val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
-            token = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }; editing = true
-        }, modifier = Modifier.fillMaxWidth()) }
         if(editing) item { RemotePanel {
             RemoteField(name, { name = it }, "环境名称")
             if (!local && editId == null) {
@@ -104,7 +99,7 @@ fun HermesConnectionPage(vm: HermesViewModel) {
             }
         } }
         if(state.active?.local == true) item { RemotePanel {
-            Text(if (BuildConfig.EMBEDDED_TERMUX) "本机 Hermes · Termux 原生版" else "本机 Hermes 运行时", fontSize = 20.sp)
+            Text("本机 Hermes · Termux 原生版", fontSize = 20.sp)
             Text("阶段：${state.local.phase.label}　${state.local.detail}")
             if(state.local.runtimeVersion.isNotBlank()) Text("运行时版本：${state.local.runtimeVersion}", fontSize = 13.sp)
             when(state.local.phase) {
@@ -122,8 +117,7 @@ fun HermesConnectionPage(vm: HermesViewModel) {
                 Text("日志", fontSize = 16.sp)
                 state.local.log.takeLast(8).forEach { Text(it, fontSize = 12.sp, color = COUITheme.colorScheme.labelSecondary) }
             }
-            if (BuildConfig.EMBEDDED_TERMUX) Text("Hermes 原生测试版 · 仅监听 127.0.0.1:8642。模型配置保存在应用私有目录，保存后请重启网关。", fontSize = 13.sp)
-            else Text("首次下载包含 Hermes 和依赖的预制 Ubuntu rootfs，体积以发布包为准；校验完成后才激活，不在手机上运行 apt/dpkg。API 仅监听 127.0.0.1:8642，数据在应用私有目录。", fontSize = 13.sp)
+            Text("Hermes 原生版 · 仅监听 127.0.0.1:8642。模型配置保存在应用私有目录，保存后请重启网关。", fontSize = 13.sp)
         } }
     }
     if(modelDialog) {
@@ -159,14 +153,17 @@ fun HermesInventoryPage(kind: String, vm: HermesViewModel) {
     var confirmation by remember { mutableStateOf<Pair<String,String>?>(null) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { RemotePanel { Text(state.active?.name ?: "请先选择运行环境"); TextButton(text = "从 Hermes 刷新", enabled = !state.busy && state.active != null, onClick = { vm.discover(kind) }); Text("只展示服务端返回的内容。接口不支持时报告错误，不生成模拟数据。", fontSize = 13.sp) } }
+        if (kind == "jobs" && state.schedulerUnavailable) item { RemotePanel {
+            Text("本机调度服务未运行。请启动完整网关或切换到可用的远端环境。")
+        } }
         val list = when(kind) { "model" -> state.models; "skills" -> state.skills; else -> state.jobs }
         if(list.isEmpty()) item { RemotePanel { Text("暂无内容，或尚未刷新。") } }
         items(list, key = { "${it.body}:${it.id}" }) { row -> RemotePanel {
             Text(row.title, fontSize = 19.sp); Text(row.body)
             if(kind == "model") TextButton(text = if(state.selectedModel == row.id && state.selectedProvider == row.body) "已选择" else "选择用于后续对话", enabled = !state.busy, onClick = { vm.chooseModel(row.id, row.body) })
             if(kind == "jobs") {
-                TextButton(text = if(row.enabled) "暂停" else "恢复", enabled = !state.busy, onClick = { vm.jobAction(row.id, if(row.enabled) "pause" else "resume") })
-                TextButton(text = "立即执行", enabled = !state.busy, onClick = { confirmation = row.id to "run" })
+                TextButton(text = if(row.enabled) "暂停" else "恢复", enabled = !state.busy && (row.enabled || !state.schedulerUnavailable), onClick = { vm.jobAction(row.id, if(row.enabled) "pause" else "resume") })
+                TextButton(text = "立即执行", enabled = !state.busy && !state.schedulerUnavailable, onClick = { confirmation = row.id to "run" })
                 TextButton(text = "删除定时任务", enabled = !state.busy, onClick = { confirmation = row.id to "delete" })
                 if(confirmation?.first == row.id) {
                     Text(if(confirmation?.second == "run") "将立即执行远端工具，确定继续？" else "将删除远端定时任务，确定继续？")
@@ -175,7 +172,7 @@ fun HermesInventoryPage(kind: String, vm: HermesViewModel) {
                 }
             }
         } }
-        if(kind == "jobs") item { RemotePanel {
+        if(kind == "jobs" && !state.schedulerUnavailable) item { RemotePanel {
             Text("创建定时任务", fontSize = 20.sp); RemoteField(jobName, { jobName = it }, "名称")
             RemoteField(schedule, { schedule = it }, "时间表达式，例如 0 9 * * *")
             RemoteField(prompt, { prompt = it }, "要让 Hermes 执行的任务")

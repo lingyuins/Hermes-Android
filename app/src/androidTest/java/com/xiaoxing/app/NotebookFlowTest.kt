@@ -13,7 +13,10 @@ class NotebookFlowTest {
         app.onNodeWithText("添加第一条记忆").performScrollTo().performClick()
         app.onAllNodes(hasSetTextAction())[0].performTextInput("回归验证记忆")
         app.onAllNodes(hasSetTextAction())[1].performTextInput("喜欢安静的早晨")
-        app.onNodeWithText("保存", useUnmergedTree = true).performClick()
+        app.activityRule.scenario.recreate()
+        app.onNodeWithText("回归验证记忆").assertIsDisplayed()
+        app.onNodeWithText("喜欢安静的早晨").assertIsDisplayed()
+        app.onNodeWithText("保存", useUnmergedTree = true).performScrollTo().performClick()
         app.waitUntil(5000) { app.onAllNodesWithText("回归验证记忆").fetchSemanticsNodes().isNotEmpty() }
         app.onNodeWithText("回归验证记忆").performScrollTo().assertIsDisplayed()
         app.onNodeWithText("展开全文", useUnmergedTree = true).performScrollTo().performClick()

@@ -4,7 +4,7 @@ package com.xiaoxing.app.hermes
 data class SentPrompt(val text: String, val previousRowId: String?)
 
 internal val HermesState.taskSettled: Boolean
-    get() = approval == null && RunPolicy.canSend(runStatus, pending)
+    get() = approval == null && prompts.isEmpty() && RunPolicy.canSend(runStatus, pending)
 
 internal val HermesState.canSwitchChat: Boolean
     get() = connected && !busy && taskSettled
@@ -12,7 +12,7 @@ internal val HermesState.canSwitchChat: Boolean
 internal val HermesState.canStopChat: Boolean
     get() = connected && !busy && "run_stop" in features && runStatus != "stopping" &&
         (runId.isNotBlank() || active?.protocol == ConnectionProtocol.DASHBOARD && runtimeSessionId.isNotBlank()) &&
-        (RunPolicy.active(runStatus) || runStatus == "unknown")
+        (RunPolicy.active(runStatus) || runStatus == "unknown" && active?.protocol == ConnectionProtocol.DASHBOARD)
 
 internal fun List<RemoteRow>.matchingSessions(query: String): List<RemoteRow> {
     val term = query.trim()
@@ -33,7 +33,8 @@ internal fun HermesState.chatTail(): ChatTail {
 }
 
 internal fun HermesState.taskLabel(): String = when {
-    approval != null || runStatus == "waiting_for_approval" -> "等待你的确认"
+    prompts.any { it.kind == "clarify" } -> "等待你补充信息"
+    prompts.isNotEmpty() || approval != null || runStatus == "waiting_for_approval" -> "等待你的确认"
     pending && !busy -> "发送结果待确认"
     runStatus == "submitting" -> "正在发送"
     runStatus == "queued" -> "正在排队"
