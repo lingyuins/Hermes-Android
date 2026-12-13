@@ -12,6 +12,7 @@ import com.xiaoxing.app.hermes.runtime.ModelEndpoint
 import com.xiaoxing.app.hermes.runtime.ModelTestResult
 import com.xiaoxing.app.hermes.runtime.LocalRuntimeEngine
 import com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus
+import com.xiaoxing.app.NotificationCenter
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -34,7 +35,8 @@ data class HermesState(
     val runStatus: String = "", val output: String = "", val events: List<String> = emptyList(), val lastSeq: Long = -1,
     val pending: Boolean = false, val models: List<RemoteRow> = emptyList(),
     val selectedModel: String = "", val selectedProvider: String = "", val approval: String? = null,
-    val skills: List<RemoteRow> = emptyList(), val jobs: List<RemoteRow> = emptyList(), val error: String? = null,
+    val skills: List<RemoteRow> = emptyList(), val jobs: List<RemoteJob> = emptyList(), val jobHistoryId: String? = null,
+    val jobHistory: List<JobExecution> = emptyList(), val editingJob: RemoteJob? = null, val error: String? = null,
     val runtimeSessionId: String = "", val replayEpoch: String = "", val draft: String = "",
     val profiles: List<String> = emptyList(), val segmentOffsets: Map<String, Int> = emptyMap(),
     val streamTurn: String = "", val streamGap: Boolean = false,
@@ -81,7 +83,11 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private var checkpointDirty = false
     private var resuming = false
     private val bufferedEvents = ArrayList<Pair<String, JSONObject>>()
-    private fun change(block: (HermesState) -> HermesState) { mutable.update(block) }
+    private fun change(block: (HermesState) -> HermesState) {
+        val previous = mutable.value
+        mutable.update(block)
+        if (!resuming) NotificationCenter.chatChanged(getApplication(), previous, mutable.value)
+    }
     init {
         viewModelScope.launch {
             GatewayStatusStore.status.collect { status -> status?.let(::applyGatewayStatus) }
@@ -618,6 +624,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
     private suspend fun resumeDashboard(client: RemoteConnection) {
         if (mutable.value.sessionId.isBlank()) return
+        val beforeResume = mutable.value
         resuming = true; bufferedEvents.clear()
         try {
             val snapshot = rpc(client, "session.resume", JSONObject().put("session_id", mutable.value.sessionId)
@@ -651,6 +658,8 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             val open = cursor.optJSONArray("open_requests") ?: snapshot.optJSONArray("open_requests") ?: JSONArray()
             for (i in 0 until open.length()) applyServerRequest(open.getJSONObject(i))
             persist()
+            // A replay may contain many old turns. Only notify about the reconciled state.
+            NotificationCenter.chatChanged(getApplication(), beforeResume, mutable.value)
         } finally {
             resuming = false
             val buffered = bufferedEvents.toList(); bufferedEvents.clear()
@@ -766,8 +775,8 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
     private suspend fun loadJobs(client: RemoteConnection) {
         val result = request(client, "GET", if (client.dashboard != null) "api/cron/jobs" else "api/jobs?include_disabled=true")
-        change { it.copy(jobs = rows(result.optJSONArray("jobs") ?: JSONArray()) { row -> RemoteRow(row.getString("id"), row.optString("name"),
-            "${row.optString("schedule_display")}\n${row.optString("prompt")}\n状态：${row.optString("last_status")}\n下次：${row.optString("next_run_at")}", row.optBoolean("enabled")) }) }
+        val jobs = parseRemoteJobs(result, emptyOnMissing = true)
+        change { it.copy(jobs = jobs, jobHistoryId = null, jobHistory = emptyList(), editingJob = null) }
     }
     fun jobAction(id: String, operation: String) = action { client ->
         require(!mutable.value.schedulerUnavailable || operation in setOf("pause", "delete")) { "本机调度服务未运行" }
@@ -784,6 +793,51 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         request(client, "POST", if (client.dashboard != null) "api/cron/jobs" else "api/jobs",
             JSONObject().put("name", name).put("schedule", schedule).put("prompt", prompt).put("deliver", "local"))
         loadJobs(client)
+    }
+
+    fun editJob(draft: RemoteJob?) {
+        if (!mutable.value.busy) change { it.copy(editingJob = draft) }
+    }
+
+    fun updateJob() = action { client ->
+        require(!mutable.value.schedulerUnavailable) { "本机调度服务未运行" }
+        val draft = checkNotNull(mutable.value.editingJob) { "请先选择定时任务" }
+        val original = mutable.value.jobs.firstOrNull { it.id == draft.id } ?: error("请刷新定时任务列表")
+        val updates = draft.changesFrom(original)
+        val id = HermesApi.segment(draft.id)
+        if (client.dashboard != null) {
+            request(client, "PUT", "api/cron/jobs/$id", JSONObject().put("updates", updates))
+        } else {
+            request(client, "PATCH", "api/jobs/$id", updates)
+        }
+        change { it.copy(editingJob = null) }
+        try {
+            loadJobs(client)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (failure: Exception) {
+            change { it.copy(jobs = emptyList(), jobHistoryId = null, jobHistory = emptyList(),
+                error = "定时任务已保存，列表刷新失败，请重新刷新") }
+        }
+    }
+
+    fun loadJobHistory(id: String) = action { client ->
+        val path = if (client.dashboard != null) "api/cron/jobs/${HermesApi.segment(id)}/runs?limit=20"
+            else "api/jobs/${HermesApi.segment(id)}"
+        val result = try {
+            request(client, "GET", path)
+        } catch (failure: HermesApiException) {
+            if (failure.statusCode != 404 && failure.statusCode != 405) throw failure
+            if (client.dashboard == null) {
+                change { it.copy(jobHistoryId = id, jobHistory = parseJobExecutions(JSONObject())) }
+                return@action
+            }
+            request(client, "GET", "api/cron/jobs/${HermesApi.segment(id)}")
+        } catch (failure: DashboardHttpException) {
+            if (failure.statusCode != 404 && failure.statusCode != 405) throw failure
+            request(client, "GET", "api/cron/jobs/${HermesApi.segment(id)}")
+        }
+        change { it.copy(jobHistoryId = id, jobHistory = parseJobExecutions(result)) }
     }
 
     private fun localStatus(block: (LocalRuntimeStatus) -> LocalRuntimeStatus) =

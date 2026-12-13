@@ -39,6 +39,39 @@ class NotebookFilesTest {
         assertEquals(original + task, tasksOn(restored, day, includeAll = true))
     }
 
+    @Test fun taskReminderTimeSurvivesRestartAndOverdueTasksExcludeCompletedItems() {
+        val repo = NotebookFiles(temp.root) { null }
+        repo.load()
+        val today = java.time.LocalDate.of(2026, 12, 13)
+        val overdue = Note(kind = NoteKind.TASK, title = "逾期", dueDate = today.minusDays(1).toString(), dueTime = "09:30")
+        val completed = Note(kind = NoteKind.TASK, title = "已完成", dueDate = today.minusDays(2).toString(), done = true)
+        repo.save(listOf(overdue, completed))
+
+        val restored = NotebookFiles(temp.root) { null }.load()
+
+        assertEquals("09:30", restored.first { it.id == overdue.id }.dueTime)
+        assertEquals(listOf(overdue), overdueTasks(restored, today.atStartOfDay()))
+        assertTrue(overdueTasks(restored, today.minusDays(3).atStartOfDay()).isEmpty())
+    }
+
+    @Test fun overdueIncludesElapsedTimesTodayAndPostponementKeepsTheNextFutureTime() {
+        val current = java.time.LocalDateTime.parse("2026-12-31T10:00:00")
+        val early = Note(kind = NoteKind.TASK, title = "早于现在", dueDate = "2026-12-31", dueTime = "09:30")
+        val late = early.copy(id = "late", title = "晚于现在", dueTime = "10:30")
+        val noTime = early.copy(id = "no-time", title = "今天未设时刻", dueTime = "")
+        val yesterday = late.copy(id = "yesterday", dueDate = "2026-12-30")
+        val completed = early.copy(id = "completed", done = true)
+        val undated = early.copy(id = "legacy", dueDate = "")
+        val notes = listOf(early, late, completed, noTime, yesterday, undated)
+        assertEquals(listOf(yesterday, early), overdueTasks(notes, current))
+        assertEquals("2026-12-31", yesterday.postponedDate(current).toString())
+        assertEquals("2027-01-01", early.postponedDate(current).toString())
+        assertEquals("2027-01-01", yesterday.copy(dueTime = "09:30").postponedDate(current).toString())
+        assertNull(completed.reminderTime())
+        assertNull(undated.reminderTime())
+        assertNull(noTime.reminderTime())
+    }
+
     @Test fun unreadableLegacyDataNeverPermitsWrite() {
         val repo = NotebookFiles(temp.root) { "[broken" }
         assertThrows(Exception::class.java) { repo.load() }

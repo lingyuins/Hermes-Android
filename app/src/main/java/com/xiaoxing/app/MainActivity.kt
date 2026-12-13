@@ -1,6 +1,7 @@
 package com.xiaoxing.app
 
 import android.content.Intent
+import android.net.Uri
 import kotlinx.coroutines.launch
 import android.os.Bundle
 import android.provider.Settings
@@ -25,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.xiaoxing.app.data.*
 import io.github.suqi8.coui.kmp.basic.*
 import io.github.suqi8.coui.kmp.preference.*
@@ -36,10 +39,35 @@ import androidx.core.view.WindowCompat
 import com.xiaoxing.app.hermes.*
 
 class MainActivity : ComponentActivity() {
+    internal var notificationTarget by mutableStateOf<Uri?>(null)
+        private set
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) receiveNotification(intent)
+        else notificationTarget = savedInstanceState.getString("notificationTarget")?.let(Uri::parse)
         enableEdgeToEdge()
         setContent { XiaoxingApp() }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("notificationTarget", notificationTarget?.toString())
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receiveNotification(intent)
+    }
+
+    internal fun receiveNotification(intent: Intent) {
+        if (intent.action == NotificationCenter.ACTION_OPEN && intent.data?.scheme == "xiaoxing") {
+            notificationTarget = intent.data
+        }
+    }
+
+    internal fun consumeNotification(target: Uri) {
+        if (notificationTarget == target) notificationTarget = null
     }
 }
 
@@ -86,6 +114,79 @@ private fun AppContent(vm: AppViewModel) {
     var ideas by rememberSaveable { mutableStateOf(false) }
     var notice by rememberSaveable { mutableStateOf<String?>(null) }
     val context = LocalContext.current
+    val activity = LocalView.current.context.let { viewContext ->
+        generateSequence(viewContext) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<MainActivity>().firstOrNull()
+    }
+    val target = activity?.notificationTarget
+    val inForm = editing != null || detail != null ||
+        route in setOf("account", "service", "jobs", "model") || route in DashboardSettings.paths
+    var deferredNoticeFor by remember { mutableStateOf<Uri?>(null) }
+    LaunchedEffect(target, inForm) {
+        if (target != null && inForm && target != deferredNoticeFor) {
+            deferredNoticeFor = target
+            notice = "请先完成当前操作，退出此页后将打开通知。"
+        }
+    }
+    LaunchedEffect(target, inForm, saving, ready, notes, remote.active?.id, remote.active?.profile,
+        remote.busy, remote.connected, remote.sessionId, remote.canSwitchChat, remote.draft, remote.sessions) {
+        if (target == null || inForm || saving) return@LaunchedEffect
+        if (target.host == "chat" && (remote.busy || route == "service" && remote.active?.id == target.pathSegments.firstOrNull())) {
+            return@LaunchedEffect
+        }
+        val ids = target.pathSegments
+        when (target.host) {
+            "task" -> {
+                if (!ready) return@LaunchedEffect
+                val task = notes.find { it.kind == NoteKind.TASK && it.id == ids.singleOrNull() }
+                if (task == null) notice = "这项待办已删除。"
+                tabName = Tab.TODAY.name
+                detail = task
+                route = ""
+                activity.consumeNotification(target)
+            }
+            "chat" -> {
+                if (ids.size != 3 || remote.active?.id != ids[0] || remote.active?.profile != ids[1]) {
+                    if (ids.size != 3) {
+                        notice = "这条 Hermes 通知信息无效，请从会话历史中打开对应任务。"
+                        activity.consumeNotification(target)
+                    } else {
+                        notice = "这条通知来自其他运行环境或 Profile，请先切换到原环境。"
+                        homeRoute("service")
+                    }
+                } else {
+                    tabName = Tab.CHAT.name
+                    route = ""
+                    when {
+                        remote.sessionId == ids[2] -> {
+                            if (!remote.connected && !remote.busy && remote.active?.local == false) hermes.connect()
+                            else if (remote.connected && !remote.busy) activity.consumeNotification(target)
+                        }
+                        remote.canSwitchChat && remote.draft.isBlank() && remote.sessions.any { it.id == ids[2] } ->
+                            hermes.openSession(ids[2])
+                        else -> {
+                            notice = "当前会话已切换，请从历史会话打开原任务。"
+                            activity.consumeNotification(target)
+                        }
+                    }
+                }
+                detail = null
+            }
+            "runtime" -> {
+                detail = null
+                homeRoute("service")
+                activity.consumeNotification(target)
+            }
+            else -> {
+                notice = "无法打开此通知，请返回小星后重试。"
+                activity.consumeNotification(target)
+            }
+        }
+        ideas = false
+    }
+    LaunchedEffect(remote.active?.id) {
+        if (remote.active != null) NotificationCenter.createChannels(context)
+    }
     val picker = androidx.activity.compose.rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
@@ -161,7 +262,9 @@ private fun AppContent(vm: AppViewModel) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     editing != null -> Editor(editing!!, saving, { editing = it }, vm::saveEditor, { editing = null })
-                    detail != null -> NoteDetail(detail!!, saving, { editing = detail; detail = null }, { vm.delete(detail!!.id) })
+                    detail != null -> NoteDetail(detail!!, saving, { editing = detail; detail = null },
+                        { vm.delete(detail!!.id) }, change = { updated -> vm.save(updated) { detail = null } },
+                        postpone = vm::postpone)
                     route == "search" -> SearchPage(notes, { detail = it })
                     route == "service" -> HermesConnectionPage(hermes) { route = "model" }
                     route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
@@ -187,7 +290,8 @@ private fun AppContent(vm: AppViewModel) {
                     else -> pages.SaveableStateProvider(tab.name) {
                         if (tab == Tab.TODAY) TodayPage(notes, add = { editing = Note(kind = NoteKind.TASK, title = "", dueDate = it) },
                             toggle = { vm.save(it.copy(done = !it.done, updated = now())) },
-                            open = { detail = it }, route = ::homeRoute, ask = ::prompt)
+                            open = { detail = it }, route = ::homeRoute, ask = ::prompt,
+                            reschedule = vm::postpone)
                         else MemoryPage(notes, showHero, vm::hideHero, add = { add(NoteKind.MEMORY) },
                             importText = ::importText, apps = { homeRoute("apps") },
                             chat = { tabName = Tab.CHAT.name }, open = { detail = it })
@@ -301,6 +405,18 @@ private fun Editor(note: Note, saving: Boolean, change: (Note) -> Unit, save: ()
                         change(note.copy(dueDate = java.time.LocalDate.of(y, m + 1, day).toString()))
                     }, d.year, d.monthValue - 1, d.dayOfMonth).show()
                 })
+                val selectedTime = runCatching { java.time.LocalTime.parse(note.dueTime) }.getOrDefault(java.time.LocalTime.NOON)
+                TextButton(text = if (note.dueTime.isBlank()) "设置提醒时间" else "提醒时间 · ${note.dueTime}", enabled = !saving, onClick = {
+                    android.app.TimePickerDialog(context, { _, hour, minute ->
+                        change(note.copy(dueDate = note.dueDate.ifBlank { java.time.LocalDate.now().toString() },
+                            dueTime = java.time.LocalTime.of(hour, minute).toString()))
+                    }, selectedTime.hour, selectedTime.minute, true).show()
+                })
+                if (note.dueTime.isNotBlank()) {
+                    TextButton(text = "取消提醒时间", enabled = !saving, onClick = { change(note.copy(dueTime = "")) })
+                    if (!note.done) NotificationSettings(remindersOnly = true)
+                }
+                Caption("提醒按本机时区触发。Android 可能因省电策略延后通知。")
             }
             Caption("保存在此设备，不会自动上传。")
         } }
@@ -310,10 +426,23 @@ private fun Editor(note: Note, saving: Boolean, change: (Note) -> Unit, save: ()
     }
 }
 @Composable
-private fun NoteDetail(note: Note, saving: Boolean, edit: () -> Unit, delete: () -> Unit) {
+private fun NoteDetail(note: Note, saving: Boolean, edit: () -> Unit, delete: () -> Unit,
+                       change: (Note) -> Unit, postpone: (Note) -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        item { Panel { Text(note.title, fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption(note.updated); if (note.dueDate.isNotBlank()) Caption("安排日期 · ${note.dueDate}"); SelectionContainer { Text(if (note.body.isBlank()) note.title else note.body, lineHeight = 28.sp) } } }
+        item { Panel { Text(note.title, fontSize = 26.sp, fontWeight = FontWeight.Bold); Caption(note.updated)
+            if (note.dueDate.isNotBlank()) Caption("安排日期 · ${note.dueDate}${note.dueTime.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}")
+            SelectionContainer { Text(if (note.body.isBlank()) note.title else note.body, lineHeight = 28.sp) } } }
+        if (note.kind == NoteKind.TASK) item { Panel {
+            TextButton(text = if (note.done) "标记待完成" else "标记完成", enabled = !saving,
+                onClick = { change(note.copy(done = !note.done, updated = now())) })
+            if (!note.done) {
+                TextButton(text = "延期至 ${note.postponedDate(java.time.LocalDateTime.now())}", enabled = !saving,
+                    onClick = { postpone(note) })
+                if (note.dueTime.isNotBlank()) TextButton(text = "取消提醒", enabled = !saving,
+                    onClick = { change(note.copy(dueTime = "", updated = now())) })
+            }
+        } }
         item { TextButton(text = "编辑", enabled = !saving, onClick = edit, modifier = Modifier.fillMaxWidth()) }
         item { TextButton(text = "删除", onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) }
         if(confirm) item { Panel { Text("确定删除这条内容？此操作无法撤销。"); TextButton(text = "确认删除", enabled = !saving, onClick = delete); TextButton(text = "保留内容", enabled = !saving, onClick = { confirm = false }) } }
@@ -342,7 +471,31 @@ private fun routeTitle(route: String): String = when(route) {
     "memoryService" -> "长期记忆服务"; "usage" -> "用量"; "apps" -> "连接应用"; "devices" -> "连接设备"; "skills" -> "技能"
     "tools" -> "连接聊天工具"; "appearance" -> "外观"; "background" -> "后台优化"
     "shares" -> "分享链接管理"; "about" -> "关于小星"; "support" -> "联系支持"
-    "search" -> "搜索"; "service" -> "运行环境"; "jobs" -> "Hermes 定时任务"; "logs" -> "诊断日志"; else -> "设置"
+    "search" -> "搜索"; "service" -> "运行环境"; "jobs" -> "Hermes 定时任务"; "logs" -> "诊断日志"
+    "notifications" -> "消息通知"; else -> "设置"
+}
+
+@Composable
+private fun NotificationSettings(remindersOnly: Boolean = false) {
+    val context = LocalContext.current
+    val channel = if (remindersOnly) NotificationCenter.CHANNEL_REMINDERS else null
+    var enabled by remember(channel) { mutableStateOf(NotificationCenter.canPost(context, channel)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        NotificationCenter.createChannels(context)
+        enabled = NotificationCenter.canPost(context, channel)
+    }
+    if (remindersOnly && enabled) return
+    Text(when {
+        remindersOnly -> "待办通知已关闭。开启后才能收到提醒。"
+        enabled -> "通知已开启。可在系统设置中分别调整待办、Hermes 任务和本机服务异常通知。"
+        else -> "通知已关闭。开启后才能收到待办提醒和 Hermes 状态通知。"
+    }, lineHeight = 25.sp)
+    TextButton(text = "打开系统通知设置", onClick = {
+        val settings = if (channel != null && NotificationCenter.canPost(context)) {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_CHANNEL_ID, channel)
+        } else Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        context.startActivity(settings.putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+    })
 }
 
 @Composable
@@ -363,6 +516,7 @@ private fun SettingsPage(route: String, vm: AppViewModel, remote: HermesState, n
             } } }
             "subscription" -> item { Panel { EmptyCopy("没有账号计费接口", "Hermes 服务连接不代表订阅或额度服务。当前不提供虚构用量或重置操作。"); TextButton(text = "运行环境", onClick = { open("service") }) } }
             "logs" -> item { DiagnosticsPanel() }
+            "notifications" -> item { Panel { NotificationSettings() } }
             "background" -> item { Panel {
                 Text("本机网关 · ${remote.local.summary}", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 if (remote.local.detail.isNotBlank()) Text(remote.local.detail)

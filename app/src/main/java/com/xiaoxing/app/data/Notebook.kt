@@ -6,7 +6,9 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
@@ -14,7 +16,7 @@ import java.util.UUID
 enum class NoteKind { MEMORY, IDEA, TASK, MESSAGE }
 data class Note(val id: String = UUID.randomUUID().toString(), val kind: NoteKind,
     val title: String, val body: String = "", val updated: String = now(), val done: Boolean = false,
-    val dueDate: String = "")
+    val dueDate: String = "", val dueTime: String = "")
 
 internal fun memoryFromMessage(text: String, source: String): Note? {
     val content = text.trim()
@@ -24,8 +26,34 @@ internal fun memoryFromMessage(text: String, source: String): Note? {
     return Note(kind = NoteKind.MEMORY, title = title, body = "来源 · $source\n\n$content")
 }
 
-fun tasksOn(notes: List<Note>, day: java.time.LocalDate, includeAll: Boolean = false): List<Note> =
+fun tasksOn(notes: List<Note>, day: LocalDate, includeAll: Boolean = false): List<Note> =
     notes.filter { it.kind == NoteKind.TASK && (includeAll || it.dueDate == day.toString()) }
+        .sortedWith(compareBy<Note>({ it.done }, { it.dueDate }, { it.dueTime }, { it.updated }))
+
+internal fun Note.reminderTime(): LocalDateTime? {
+    if (kind != NoteKind.TASK || done || dueDate.isBlank() || dueTime.isBlank()) return null
+    return runCatching { LocalDateTime.of(LocalDate.parse(dueDate), LocalTime.parse(dueTime)) }.getOrNull()
+}
+
+internal fun overdueTasks(notes: List<Note>, current: LocalDateTime): List<Note> =
+    notes.filter { note ->
+        if (note.kind != NoteKind.TASK || note.done || note.dueDate.isBlank()) return@filter false
+        val date = runCatching { LocalDate.parse(note.dueDate) }.getOrNull() ?: return@filter false
+        date < current.toLocalDate() || (date == current.toLocalDate() &&
+            note.dueTime.isNotBlank() && note.reminderTime()?.isBefore(current) == true)
+    }.sortedWith(compareBy({ it.dueDate }, { it.dueTime }, { it.updated }))
+
+internal fun Note.postponedDate(current: LocalDateTime): LocalDate {
+    val today = current.toLocalDate()
+    val date = runCatching { LocalDate.parse(dueDate) }.getOrDefault(today)
+    val time = reminderTime()?.toLocalTime()
+    return when {
+        date >= today -> date.plusDays(1)
+        time == null || time > current.toLocalTime() -> today
+        else -> today.plusDays(1)
+    }
+}
+
 fun now(): String = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
 
 interface NotebookRepository {
@@ -75,7 +103,8 @@ internal class NotebookFiles(private val dir: File, private val legacy: () -> St
         check(read() == previous) { "笔记内容已变化，请重新读取" }
         val array = JSONArray()
         notes.forEach { array.put(JSONObject().put("id", it.id).put("kind", it.kind.name)
-            .put("title", it.title).put("body", it.body).put("updated", it.updated).put("done", it.done).put("dueDate", it.dueDate)) }
+            .put("title", it.title).put("body", it.body).put("updated", it.updated).put("done", it.done)
+            .put("dueDate", it.dueDate).put("dueTime", it.dueTime)) }
         val raw = array.toString()
         check(decode(raw) == notes)
         if (primary.exists()) replace(backup, previous)
@@ -117,7 +146,8 @@ internal class NotebookFiles(private val dir: File, private val legacy: () -> St
             val id = row.get("id") as String
             require(id.isNotBlank() && ids.add(id))
             Note(id, NoteKind.valueOf(row.get("kind") as String), row.get("title") as String,
-                row.get("body") as String, row.get("updated") as String, row.get("done") as Boolean, row.optString("dueDate", ""))
+                row.get("body") as String, row.get("updated") as String, row.get("done") as Boolean,
+                row.optString("dueDate", ""), row.optString("dueTime", ""))
         }
     }
 }

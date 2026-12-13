@@ -34,6 +34,78 @@ class DashboardIntegrationTest {
     }
     private fun idle(vm: HermesViewModel) = await { !vm.state.value.busy }
 
+    @Test fun dashboardCronEditsAndHistoryFollowTheSelectedProfileAndRetainFailedDrafts() {
+            val peer = DashboardFixture()
+            val server = peer.server
+            val vm = main { HermesViewModel(instrumentation.targetContext.applicationContext as Application) }
+            val root = "/p/mobile/api/cron/jobs"
+            val listPath = "$root?profile=default"
+            val jobPath = "$root/daily?profile=default"
+            val job = """{"id":"daily","name":"日报","enabled":true,"schedule":{"kind":"interval","minutes":90},"prompt":"整理"}"""
+            fun listing(row: String) = MockResponse().setBody("[$row]")
+            val base = peer.url
+            main { vm.saveEnvironment(null, "jobs-dashboard", base, "test-token", false, ConnectionProtocol.DASHBOARD) }
+            val environment = vm.state.value.active!!.id
+            try {
+                main { vm.connect() }
+                await { !vm.state.value.busy && (vm.state.value.connected || vm.state.value.error != null) }
+                assertTrue(vm.state.value.error.orEmpty(), vm.state.value.connected)
+                fun enqueue(response: MockResponse) {
+                    response.setHeader("Content-Type", "application/json")
+                    peer.cronResponses.add(response)
+                }
+                fun takeRequest(): RecordedRequest? = peer.cronRequests.poll(2, TimeUnit.SECONDS)
+
+                enqueue(listing(job))
+                main { vm.discover("jobs") }
+                idle(vm)
+                val listRequest = checkNotNull(takeRequest())
+                assertEquals("GET", listRequest.method)
+                assertEquals(listPath, listRequest.path)
+                assertTrue(vm.state.value.error.orEmpty(), vm.state.value.jobs.isNotEmpty())
+                val original = vm.state.value.jobs.single()
+                assertEquals("every 90m", original.schedule)
+                val draft = original.copy(name = "周报", schedule = "0 9 * * 1")
+                enqueue(MockResponse().setResponseCode(400))
+                main { vm.editJob(draft); vm.updateJob() }
+                idle(vm)
+                assertNotNull(vm.state.value.error)
+                assertEquals(draft, vm.state.value.editingJob)
+                val rejected = takeRequest()!!
+                assertEquals(jobPath, rejected.path)
+                assertEquals("PUT", rejected.method)
+                val body = JSONObject(rejected.body.readUtf8())
+                val update = body.getJSONObject("updates")
+                assertEquals("周报", update.getString("name"))
+                assertEquals("0 9 * * 1", update.getString("schedule"))
+                assertFalse(update.has("prompt"))
+
+                val updated = """{"id":"daily","name":"周报","schedule":{"kind":"cron","expr":"0 9 * * 1"},"prompt":"整理"}"""
+                enqueue(MockResponse().setBody(updated))
+                enqueue(listing(updated))
+                main { vm.updateJob() }
+                idle(vm)
+                assertNull(vm.state.value.error)
+                assertNull(vm.state.value.editingJob)
+                assertEquals("周报", vm.state.value.jobs.single().name)
+                assertEquals(jobPath, takeRequest()?.path)
+                assertEquals(listPath, takeRequest()?.path)
+
+                val history = """{"runs":[{"started_at":1797210000,"preview":"已整理"}]}"""
+                enqueue(MockResponse().setBody(history))
+                main { vm.loadJobHistory(original.id) }
+                idle(vm)
+                val historyPath = "$root/daily/runs?limit=20&profile=default"
+                assertEquals(historyPath, takeRequest()?.path)
+                assertEquals("已整理", vm.state.value.jobHistory.single().result)
+                main { vm.editJob(draft); vm.select(null) }
+                assertNull(vm.state.value.editingJob)
+                assertTrue(vm.state.value.jobHistory.isEmpty())
+            } finally {
+                main { vm.remove(environment) }
+                peer.close()
+            }
+    }
     @Test fun missingDefaultStillAllowsSelectingAnAccessibleProfile() {
         DashboardFixture().use { peer ->
             peer.workOnly = true
@@ -167,6 +239,8 @@ class DashboardIntegrationTest {
 private class DashboardFixture : AutoCloseable {
     val server = MockWebServer()
     val admissions = AtomicInteger()
+    val cronResponses = java.util.concurrent.LinkedBlockingQueue<MockResponse>()
+    val cronRequests = java.util.concurrent.LinkedBlockingQueue<RecordedRequest>()
     @Volatile var socket: WebSocket? = null
     @Volatile var complete = false
     @Volatile var workOnly = false
@@ -180,6 +254,11 @@ private class DashboardFixture : AutoCloseable {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val url = request.requestUrl!!
                 val path = url.encodedPath
+                if (path.startsWith("/p/mobile/api/cron/jobs")) {
+                    cronRequests.offer(request)
+                    return (cronResponses.poll(2, TimeUnit.SECONDS)
+                        ?: MockResponse().setResponseCode(503)).setHeader("Content-Type", "application/json")
+                }
                 if (path.endsWith("/api/ws")) return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         socket = webSocket

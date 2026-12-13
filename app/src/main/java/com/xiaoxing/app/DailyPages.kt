@@ -28,6 +28,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xiaoxing.app.data.Note
 import com.xiaoxing.app.data.NoteKind
+import com.xiaoxing.app.data.overdueTasks
+import com.xiaoxing.app.data.postponedDate
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -152,16 +154,24 @@ private fun lunarDate(date: LocalDate): LunarDate {
 
 @Composable
 internal fun TodayPage(notes: List<Note>, add: (String) -> Unit, toggle: (Note) -> Unit, open: (Note) -> Unit,
-                       route: (String) -> Unit, ask: (String) -> Unit) {
+                       route: (String) -> Unit, ask: (String) -> Unit, reschedule: (Note) -> Unit) {
     val time by produceState(LocalDateTime.now()) {
         while (true) { value = LocalDateTime.now(); delay(30_000) }
     }
     val today = time.toLocalDate()
-    var index by rememberSaveable(today) { mutableIntStateOf(today.dayOfWeek.value - 1) }
-    val week = remember(today) { calendarWeek(today).map { it to lunarDate(it) } }
+    var selectedDateValue by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
+    var selectionFollowsToday by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(today) { if (selectionFollowsToday) selectedDateValue = today.toString() }
+    val selectedDate = remember(selectedDateValue) { runCatching { LocalDate.parse(selectedDateValue) }.getOrDefault(today) }
+    val index = selectedDate.dayOfWeek.value - 1
+    val week = remember(selectedDate) { calendarWeek(selectedDate).map { it to lunarDate(it) } }
     val (day, lunar) = week[index]
     var all by rememberSaveable { mutableStateOf(false) }
     val tasks = remember(notes, day, all) { com.xiaoxing.app.data.tasksOn(notes, day, all) }
+    val overdue = remember(notes, day, all, time) {
+        if (!all && day == today) overdueTasks(notes, time) else emptyList()
+    }
+    val visibleTasks = remember(tasks, overdue) { tasks - overdue.toSet() }
     val done = tasks.count { it.done }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { HomeTitle("Today", Icons.Outlined.Tune, "管理定时任务") { route("jobs") } }
@@ -185,6 +195,26 @@ internal fun TodayPage(notes: List<Note>, add: (String) -> Unit, toggle: (Note) 
         }
         item {
             GlassCard {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    Icon(Icons.Outlined.ChevronLeft, "上一周", Modifier.clickable {
+                        selectedDateValue = selectedDate.minusWeeks(1).toString()
+                        selectionFollowsToday = false
+                        all = false
+                    }.padding(6.dp), tint = ink())
+                    Text("${week.first().first.year} 年 · ${shortDate(week.first().first)} 至 ${shortDate(week.last().first)}",
+                        modifier = Modifier.weight(1f), color = ink(), fontSize = 13.sp, textAlign = TextAlign.Center)
+                    Icon(Icons.Outlined.ChevronRight, "下一周", Modifier.clickable {
+                        selectedDateValue = selectedDate.plusWeeks(1).toString()
+                        selectionFollowsToday = false
+                        all = false
+                    }.padding(6.dp), tint = ink())
+                }
+                if (day != today) ActionLabel("回到今天", Modifier.fillMaxWidth()) {
+                    selectedDateValue = today.toString()
+                    selectionFollowsToday = true
+                    all = false
+                }
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val density = androidx.compose.ui.platform.LocalDensity.current
                     val width = maxOf(41.dp * density.fontScale, (maxWidth - 24.dp) / 7)
@@ -200,7 +230,11 @@ internal fun TodayPage(notes: List<Note>, add: (String) -> Unit, toggle: (Note) 
                             Column(Modifier.width(width).clip(shape)
                                 .background(if (active) Color(0x3339c6ad) else paper().copy(.75f))
                                 .border(1.dp, if (active) Color(0xff58beaf) else ink().copy(.05f), shape)
-                                .selectable(active) { index = position; all = false }.padding(vertical = 7.dp),
+                                .selectable(active) {
+                                    selectedDateValue = date.toString()
+                                    selectionFollowsToday = date == today
+                                    all = false
+                                }.padding(vertical = 7.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text("周${"一二三四五六日"[position]}", color = if (active) highlight else muted(), fontSize = 11.sp, lineHeight = 17.sp)
                                 Text("${date.monthValue}/${date.dayOfMonth}", fontWeight = FontWeight.SemiBold,
@@ -225,13 +259,35 @@ internal fun TodayPage(notes: List<Note>, add: (String) -> Unit, toggle: (Note) 
         if (!all && notes.any { it.kind == NoteKind.TASK && it.dueDate.isBlank() }) item {
             ActionLabel("查看未设置日期的旧待办和全部安排", Modifier.fillMaxWidth()) { all = true }
         }
-        items(tasks, key = { it.id }) { note ->
+        if (overdue.isNotEmpty()) item {
+            Text("逾期待办 · ${overdue.size} 项", color = Color(0xffb8472b), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        }
+        items(overdue, key = { it.id }) { note ->
+            Row(Modifier.fillMaxWidth().clip(card).background(paper().copy(.78f)).padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.RadioButtonUnchecked, "标记完成", Modifier.size(48.dp).clip(CircleShape)
+                    .clickable { toggle(note) }.padding(12.dp), tint = accent())
+                Column(Modifier.weight(1f).clickable { open(note) }.padding(vertical = 4.dp)) {
+                    Text(note.title, color = ink(), fontSize = 15.sp)
+                    Text("${note.dueDate} ${note.dueTime}".trim(), color = muted(), fontSize = 12.sp)
+                }
+                ActionLabel(if (note.postponedDate(time) == today) "移到今天" else "延至明天") { reschedule(note) }
+            }
+        }
+        if (overdue.isNotEmpty() && visibleTasks.isNotEmpty()) item {
+            Text("今日安排", color = ink(), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        }
+        items(visibleTasks, key = { it.id }) { note ->
             Row(Modifier.fillMaxWidth().clip(card).background(paper().copy(.78f)).clickable { open(note) }
                 .padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(if (note.done) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
                     if (note.done) "标记待完成" else "标记完成", Modifier.size(48.dp).clip(CircleShape)
                         .clickable { toggle(note) }.padding(12.dp), tint = accent())
-                Text(if (all) "${note.dueDate.ifBlank { "未安排" }} · ${note.title}" else note.title, Modifier.weight(1f), color = if (note.done) muted() else ink(), fontSize = 16.sp)
+                Column(Modifier.weight(1f).padding(vertical = 5.dp)) {
+                    Text(if (all) "${note.dueDate.ifBlank { "未安排" }} · ${note.title}" else note.title,
+                        color = if (note.done) muted() else ink(), fontSize = 16.sp)
+                    if (note.dueTime.isNotBlank()) Text(note.dueTime, color = muted(), fontSize = 12.sp)
+                }
                 Icon(Icons.Outlined.ChevronRight, null, tint = muted())
             }
         }
@@ -263,7 +319,7 @@ internal fun TodayPage(notes: List<Note>, add: (String) -> Unit, toggle: (Note) 
         item {
             GlassCard {
                 Text("Hermes 定时任务", color = ink(), fontSize = 17.sp)
-                Text("本机待办只用于记录。自动执行需要连接支持定时任务的服务。", color = muted(), fontSize = 14.sp)
+                Text("本机待办可设置时间提醒。自动执行任务需要连接支持定时任务的 Hermes 服务。", color = muted(), fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ActionLabel("管理定时任务", Modifier.weight(1f)) { route("jobs") }
                     ActionLabel("运行环境", Modifier.weight(1f)) { route("service") }

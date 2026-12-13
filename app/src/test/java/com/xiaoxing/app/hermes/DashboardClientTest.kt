@@ -356,6 +356,25 @@ class DashboardClientTest {
     }
 
     @Test
+    fun cronRoutesReceiveTheSelectedProfileForAllMutationMethods() {
+        MockWebServer().use { server ->
+            val client = DashboardClient(server.url("/hermes").toString(), token = "test-token", profile = "work")
+            for ((method, path) in listOf(
+                "GET" to "api/cron/jobs",
+                "PUT" to "api/cron/jobs/daily",
+                "GET" to "api/cron/jobs/daily/runs?limit=20",
+            )) {
+                server.enqueue(MockResponse().setBody("""{"jobs":[],"runs":[]}"""))
+                client.request(method, path)
+                val request = server.takeRequest(5, TimeUnit.SECONDS)!!
+                assertEquals(method, request.method)
+                assertEquals("work", request.requestUrl?.queryParameter("profile"))
+            }
+            client.close()
+        }
+    }
+
+    @Test
     fun approvalServerRequestIsForwardedAndOtherMethodsAreRejectedImmediately() {
         MockWebServer().use { server ->
             val serverSocket = AtomicReference<WebSocket>()

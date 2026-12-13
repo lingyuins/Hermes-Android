@@ -1,7 +1,5 @@
 package com.xiaoxing.app
 
-import android.content.Intent
-import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -22,7 +20,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -33,7 +30,6 @@ import io.github.suqi8.coui.kmp.theme.COUITheme
 
 @Composable
 internal fun SettingsHome(name: String, remote: HermesState, vm: AppViewModel, open: (String) -> Unit) {
-    val context = LocalContext.current
     val theme by vm.theme.collectAsStateWithLifecycle()
     val shape = RoundedCornerShape(24.dp)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 36.dp),
@@ -88,10 +84,7 @@ internal fun SettingsHome(name: String, remote: HermesState, vm: AppViewModel, o
                     "light" -> "浅色"; "dark" -> "深色"; else -> "跟随系统"
                 }) { open("appearance") }
                 DividerLine()
-                Setting(Icons.Outlined.Notifications, "消息通知") {
-                    context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
-                }
+                Setting(Icons.Outlined.Notifications, "消息通知") { open("notifications") }
                 DividerLine()
                 Setting(Icons.Outlined.BatterySaver, "后台服务与优化", remote.local.summary) { open("background") }
                 DividerLine()

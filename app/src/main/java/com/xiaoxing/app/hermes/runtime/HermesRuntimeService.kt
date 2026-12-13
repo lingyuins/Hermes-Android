@@ -109,6 +109,7 @@ class HermesRuntimeService : Service() {
     }
 
     private fun onStatus(status: GatewayStatus) {
+        if (status.phase == LocalPhase.Failed) com.xiaoxing.app.NotificationCenter.runtimeFailed(this)
         GatewayStatusStore.publish(status)
         val intent = Intent(BROADCAST_STATUS)
             .setPackage(packageName)

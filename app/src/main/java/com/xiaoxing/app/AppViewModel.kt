@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.LocalDateTime
 
 class AppViewModel(application: Application, savedState: SavedStateHandle) : AndroidViewModel(application) {
     // Keep the same draft and completion target across Activity recreation.
@@ -44,6 +45,7 @@ class AppViewModel(application: Application, savedState: SavedStateHandle) : And
                     _notes.value = withContext(Dispatchers.IO) {
                         if (recover) repository.recover() else repository.load()
                     }
+                    withContext(Dispatchers.IO) { syncReminders(emptyList(), _notes.value) }
                     ready.value = true
                 } catch (e: Exception) {
                     hasBackup.value = repository.hasBackup()
@@ -63,6 +65,12 @@ class AppViewModel(application: Application, savedState: SavedStateHandle) : And
     fun saveEditor() {
         val original = editing.value ?: return
         if (original.title.isBlank()) return
+        val previous = _notes.value.find { it.id == original.id }
+        val time = original.reminderTime()
+        if (time != null && time != previous?.reminderTime() && !time.isAfter(LocalDateTime.now())) {
+            error.value = "提醒时间已过，请选择之后的时间或取消提醒。"
+            return
+        }
         save(original.copy(title = original.title.trim(), body = original.body.trim(), updated = now())) {
             if (editing.value == original) editing.value = null
         }
@@ -70,6 +78,18 @@ class AppViewModel(application: Application, savedState: SavedStateHandle) : And
     fun save(note: Note, committed: (() -> Unit)? = null) = update(committed) { list ->
         if (list.any { it.id == note.id }) list.map { if (it.id == note.id) note else it }
         else list + note
+    }
+    fun postpone(note: Note) {
+        val nextDate = note.postponedDate(LocalDateTime.now())
+        save(note.copy(dueDate = nextDate.toString(), updated = now())) {
+            if (detail.value?.id == note.id) detail.value = null
+        }
+    }
+
+    private fun syncReminders(before: List<Note>, after: List<Note>) {
+        if (!TaskReminderScheduler.sync(getApplication(), before, after)) {
+            error.value = "笔记已保留，部分提醒设置失败。请检查系统闹钟权限后重新打开小星。"
+        }
     }
     fun delete(id: String) = update({ if (detail.value?.id == id) detail.value = null }) { list ->
         list.filterNot { it.id == id }
@@ -97,9 +117,18 @@ class AppViewModel(application: Application, savedState: SavedStateHandle) : And
             try {
                 writes.withLock {
                     check(ready.value) { "请先重新读取笔记" }
-                    commitNotes(repository, transform(_notes.value)) {
+                    val previous = _notes.value
+                    val next = transform(previous)
+                    commitNotes(repository, next) {
                         _notes.value = it
                         committed?.invoke()
+                    }
+                    withContext(Dispatchers.IO) {
+                        try {
+                            syncReminders(previous, next)
+                        } catch (e: RuntimeException) {
+                            error.value = "笔记已保留，提醒设置失败：${e.localizedMessage}"
+                        }
                     }
                 }
             } catch (e: CancellationException) {

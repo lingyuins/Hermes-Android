@@ -145,12 +145,13 @@ fun HermesInventoryPage(kind: String, vm: HermesViewModel) {
     LaunchedEffect(kind, state.active?.id, state.active?.profile, state.local.phase) {
         if (kind == "model" && state.active?.local == true && !state.local.busy) vm.refreshLocalModels()
     }
-    var jobName by rememberSaveable { mutableStateOf("") }
-    var schedule by rememberSaveable { mutableStateOf("") }
-    var prompt by rememberSaveable { mutableStateOf("") }
-    var confirmation by remember { mutableStateOf<Pair<String,String>?>(null) }
+    val scope = state.active?.let { ChatScope(it.id, it.profile) }
+    var jobName by rememberSaveable(scope) { mutableStateOf("") }
+    var schedule by rememberSaveable(scope) { mutableStateOf("") }
+    var prompt by rememberSaveable(scope) { mutableStateOf("") }
+    var confirmation by remember(scope) { mutableStateOf<Pair<String, String>?>(null) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { RemotePanel { Text(state.active?.name ?: "请先选择运行环境"); TextButton(text = "从 Hermes 刷新", enabled = !state.busy && state.active != null, onClick = { vm.discover(kind) }); Text("只展示服务端返回的内容。接口不支持时报告错误，不生成模拟数据。", fontSize = 13.sp) } }
+        item { RemotePanel { Text(state.active?.name ?: "请先选择运行环境"); TextButton(text = "从 Hermes 刷新", enabled = !state.busy && state.active != null && (kind != "jobs" || state.editingJob == null), onClick = { vm.discover(kind) }); Text("只展示服务端返回的内容。接口不支持时报告错误，不生成模拟数据。", fontSize = 13.sp) } }
         if (state.error != null) item { RemotePanel {
             Text(state.error!!)
             TextButton(text = "知道了", onClick = vm::clearError)
@@ -177,23 +178,73 @@ fun HermesInventoryPage(kind: String, vm: HermesViewModel) {
         if (kind == "jobs" && state.schedulerUnavailable) item { RemotePanel {
             Text("本机调度服务未运行。请启动完整网关或切换到可用的远端环境。")
         } }
-        val list = when(kind) { "model" -> state.models.filter { it.id.contains(query.trim(), true) || it.body.contains(query.trim(), true) }; "skills" -> state.skills; else -> state.jobs }
-        if(list.isEmpty()) item { RemotePanel { Text("暂无内容，或尚未刷新。") } }
-        items(list, key = { "${it.body.length}:${it.body}:${it.id}" }) { row -> RemotePanel {
-            Text(row.title, fontSize = 19.sp); Text(row.body)
-            if(kind == "model") TextButton(text = if(state.selectedModel == row.id && state.selectedProvider == row.body) "已选择" else "选择用于后续对话", enabled = !state.busy && (state.active?.local != true || !state.local.busy), onClick = { vm.chooseModel(row.id, row.body) })
-            if(kind == "jobs") {
-                TextButton(text = if(row.enabled) "暂停" else "恢复", enabled = !state.busy && (row.enabled || !state.schedulerUnavailable), onClick = { vm.jobAction(row.id, if(row.enabled) "pause" else "resume") })
-                TextButton(text = "立即执行", enabled = !state.busy && !state.schedulerUnavailable, onClick = { confirmation = row.id to "run" })
-                TextButton(text = "删除定时任务", enabled = !state.busy, onClick = { confirmation = row.id to "delete" })
-                if(confirmation?.first == row.id) {
-                    Text(if(confirmation?.second == "run") "将立即执行远端工具，确定继续？" else "将删除远端定时任务，确定继续？")
-                    TextButton(text = "确认操作", enabled = !state.busy, onClick = { confirmation?.let { vm.jobAction(it.first, it.second) }; confirmation = null })
-                    TextButton(text = "取消", onClick = { confirmation = null })
+        if (kind != "jobs") {
+            val list = if (kind == "model") state.models.filter {
+                it.id.contains(query.trim(), true) || it.body.contains(query.trim(), true)
+            } else state.skills
+            if (list.isEmpty()) item { RemotePanel { Text("暂无内容，或尚未刷新。") } }
+            items(list, key = { "${it.body.length}:${it.body}:${it.id}" }) { row -> RemotePanel {
+                Text(row.title, fontSize = 19.sp)
+                Text(row.body)
+                if (kind == "model") TextButton(
+                    text = if (state.selectedModel == row.id && state.selectedProvider == row.body) "已选择" else "选择用于后续对话",
+                    enabled = !state.busy && (state.active?.local != true || !state.local.busy),
+                    onClick = { vm.chooseModel(row.id, row.body) })
+            } }
+            return@LazyColumn
+        }
+        if (state.jobs.isEmpty()) item { RemotePanel { Text("暂无定时任务，或尚未刷新。") } }
+        val idle = !state.busy && state.editingJob == null
+        items(state.jobs, key = { it.id }) { job -> RemotePanel {
+            val draft = state.editingJob?.takeIf { it.id == job.id }
+            if (draft != null) {
+                Text("编辑定时任务", fontSize = 20.sp)
+                RemoteField(draft.name, { vm.editJob(draft.copy(name = it)) }, "名称")
+                RemoteField(draft.schedule, { vm.editJob(draft.copy(schedule = it)) }, "时间表达式，例如 0 9 * * *")
+                RemoteField(draft.prompt, { vm.editJob(draft.copy(prompt = it)) }, "要让 Hermes 执行的任务")
+                Text("按服务端时区执行。更改时间表达式后，服务端将重新计算下次执行时间。")
+                TextButton(text = "保存定时任务", enabled = !state.busy && !state.schedulerUnavailable && draft != job &&
+                    (draft.schedule.isNotBlank() || job.schedule.isBlank()) && (draft.prompt.isNotBlank() || job.prompt.isBlank()),
+                    onClick = vm::updateJob)
+                TextButton(text = "取消编辑", enabled = !state.busy, onClick = { vm.editJob(null) })
+                return@RemotePanel
+            }
+            Text(job.name.ifBlank { job.id }, fontSize = 19.sp)
+            Text("计划 · ${job.scheduleDisplay.ifBlank { job.schedule.ifBlank { "未提供" } }}")
+            if (job.prompt.isNotBlank()) Text(job.prompt)
+            Text("下次执行 · ${if (job.enabled) job.nextRun.ifBlank { "未提供" } else "已暂停"}")
+            if (job.lastRun.isNotBlank()) Text("上次执行 · ${job.lastRun} ${job.lastStatus}")
+            if (job.lastResult.isNotBlank()) Text(job.lastResult)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(text = if (job.enabled) "暂停" else "恢复", enabled = idle && (job.enabled || !state.schedulerUnavailable),
+                    onClick = { vm.jobAction(job.id, if (job.enabled) "pause" else "resume") })
+                TextButton(text = "编辑", enabled = idle && !state.schedulerUnavailable, onClick = {
+                    confirmation = null
+                    vm.editJob(job)
+                })
+                TextButton(text = "立即执行", enabled = idle && !state.schedulerUnavailable, onClick = { confirmation = job.id to "run" })
+            }
+            TextButton(text = if (state.jobHistoryId == job.id) "刷新执行记录" else "查看执行记录",
+                enabled = idle, onClick = { vm.loadJobHistory(job.id) })
+            if (state.jobHistoryId == job.id) {
+                if (state.jobHistory.isEmpty()) Text("服务端没有返回执行记录。")
+                state.jobHistory.forEach { execution ->
+                    Text("${execution.status.ifBlank { "状态未提供" }} · ${execution.startedAt.ifBlank { "时间未提供" }}")
+                    if (execution.finishedAt.isNotBlank() && execution.finishedAt != execution.startedAt) Text("结束 · ${execution.finishedAt}")
+                    if (execution.result.isNotBlank()) Text(execution.result)
                 }
             }
+            TextButton(text = "删除定时任务", enabled = idle, onClick = { confirmation = job.id to "delete" })
+            if (confirmation?.first == job.id) {
+                Text(if (confirmation?.second == "run") "将立即执行远端工具，确定继续？" else "将删除远端定时任务，确定继续？")
+                TextButton(text = "确认操作", enabled = idle, onClick = {
+                    confirmation?.let { vm.jobAction(it.first, it.second) }
+                    confirmation = null
+                })
+                TextButton(text = "取消", onClick = { confirmation = null })
+            }
         } }
-        if(kind == "jobs" && !state.schedulerUnavailable) item { RemotePanel {
+        if (!state.schedulerUnavailable && state.editingJob == null) item { RemotePanel {
             Text("创建定时任务", fontSize = 20.sp); RemoteField(jobName, { jobName = it }, "名称")
             RemoteField(schedule, { schedule = it }, "时间表达式，例如 0 9 * * *")
             RemoteField(prompt, { prompt = it }, "要让 Hermes 执行的任务")

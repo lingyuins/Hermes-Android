@@ -13,6 +13,18 @@ import java.util.UUID
 /** Isolated HTTP contract server. This is not a real Hermes integration claim. */
 class HermesConnectionTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+
+    @Test fun notificationTargetsRetainTaskAndDashboardSessionIdentity() {
+        val context = instrumentation.targetContext
+        val task = NotificationCenter.openIntent(context, NotificationCenter.taskTarget("task/with spaces"))
+        assertEquals(NotificationCenter.ACTION_OPEN, task.action)
+        assertEquals("xiaoxing", task.data?.scheme)
+        assertEquals(listOf("task/with spaces"), task.data?.pathSegments)
+        val chat = NotificationCenter.openIntent(context, NotificationCenter.chatTarget("env", "work", "session-1"))
+        assertEquals("chat", chat.data?.host)
+        assertEquals(listOf("env", "work", "session-1"), chat.data?.pathSegments)
+    }
+
     @Test fun authenticatedRunPersistsIdentityStopsAndIsolatesEnvironments() {
         val server = ContractServer()
         val app = instrumentation.targetContext.applicationContext as android.app.Application
