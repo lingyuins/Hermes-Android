@@ -13,6 +13,10 @@
 
 APK：`app/build/outputs/apk/debug/app-debug.apk`。
 
+运行 `.\gradlew.bat :app:assembleRelease` 生成 `app/build/outputs/apk/release/app-release-unsigned.apk`，分发前需签名。本机 Hermes 需要从应用私有目录执行原生工具，因此保留 `targetSdk 28`。仅这一处配置豁免 Google Play 目标版本检查，Release 构建仍执行其余发布检查。
+
+Shell 脚本使用 LF 换行。设备测试会从应用私有目录启动检查程序，用 Android Shell 解析 APK 内的 `termux-hermes.sh`。
+
 ## 手机本机 Hermes
 
 默认构建为 Termux 原生版（`com.xiaoxing.app.nativebeta`），仅支持 ARM64。使用 Termux Bash 5.3.20 与 Hermes 0.23.6 canary（20261204T064749Z）自带的 Bionic Python、Node 和动态库，无需另装 Termux。targetSdk 28 仅适合直接分发 APK。原生版沿用原包名和数据目录，其他包名下的笔记与密钥不会自动迁移。不同安装不能同时占用本机 8642 端口。

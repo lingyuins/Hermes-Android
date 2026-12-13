@@ -2,6 +2,7 @@ package com.xiaoxing.app.hermes.runtime
 
 import java.io.File
 import java.io.InputStream
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
 /** The two immutable aarch64 packages are extracted under our own UID. No external Termux install. */
@@ -41,16 +42,18 @@ object TermuxRuntime {
 
     fun prepare(dir: File, script: String, gateway: String) {
         val python = File(dir, "$ROOT/venv/bin/python")
-        check(python.canonicalFile == File(dir, "$PYTHON/bin/python3.14").canonicalFile && python.canExecute()) {
-            "Termux Python 路径无效"
-        }
+        val bundledPython = File(dir, "$PYTHON/bin/python3.14")
+        check(
+            bundledPython.isFile && python.canExecute() &&
+                Files.isSameFile(python.toPath(), bundledPython.toPath())
+        ) { "Termux Python 路径无效" }
         val bin = File(dir, "$USR/bin")
         File(bin, "xiaoxing-gateway.py").writeText(gateway)
         File(bin, "hermes").apply {
-            writeText(script)
+            writeText(script.replace("\r\n", "\n"))
             check(setExecutable(true, true)) { "无法设置启动脚本权限" }
         }
-        java.nio.file.Files.createSymbolicLink(File(bin, "sh").toPath(), java.nio.file.Paths.get("bash"))
+        Files.createSymbolicLink(File(bin, "sh").toPath(), java.nio.file.Paths.get("bash"))
         relocate(dir, dir)
         check(ready(dir)) { "Termux 运行时不完整" }
     }

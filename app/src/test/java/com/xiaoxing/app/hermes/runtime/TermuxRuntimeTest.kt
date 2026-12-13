@@ -1,6 +1,7 @@
 package com.xiaoxing.app.hermes.runtime
 
 import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.*
 import org.junit.Assume.assumeNotNull
 import org.junit.Rule
@@ -9,6 +10,7 @@ import org.junit.rules.TemporaryFolder
 
 class TermuxRuntimeTest {
     @get:Rule val work = TemporaryFolder()
+    private val termuxPrefix = "data/data/com.termux/files/usr"
 
     @Test fun launchesAsAppUidWithoutSecretInArguments() {
         val layout = LocalRuntimeLayout(work.root)
@@ -20,7 +22,7 @@ class TermuxRuntimeTest {
         assertEquals(secret, run.environment()["API_SERVER_KEY"])
         assertEquals("127.0.0.1", run.environment()["API_SERVER_HOST"])
         assertEquals(layout.home.path, run.environment()["HERMES_HOME"])
-        assertTrue(run.environment()["PREFIX"]!!.startsWith(layout.rootfs.path + "/"))
+        assertEquals(File(layout.rootfs, termuxPrefix).absolutePath, run.environment()["PREFIX"])
         assertNull(run.environment()["HERMES_ALLOW_ROOT_GATEWAY"])
         val check = TermuxRuntime.command(layout, layout.staging)
         assertEquals("--xiaoxing-check", check.command().last())
@@ -44,6 +46,38 @@ class TermuxRuntimeTest {
         val pkg = TermuxRuntime.packages.first().copy(bytes = 3)
         assertThrows(IllegalStateException::class.java) { TermuxRuntime.verify(pkg, "bad".byteInputStream()) }
         assertThrows(IllegalStateException::class.java) { TermuxRuntime.prepare(work.root, "", "") }
+    }
+
+    @Test fun preparesOnlyWithTheBundledPythonAndRelocatesItsHome() {
+        val layout = LocalRuntimeLayout(work.root)
+        val prefix = File(layout.staging, termuxPrefix)
+        val root = File(prefix, "lib/hermes-agent")
+        val bash = File(prefix, "bin/bash")
+        val python = File(root, "tools/python/$termuxPrefix/bin/python3.14")
+        for (executable in listOf(bash, python)) {
+            requireNotNull(executable.parentFile).mkdirs()
+            executable.writeText("#!/system/bin/sh\n")
+            assertTrue(executable.setExecutable(true, true))
+        }
+        val main = File(root, "app/hermes_cli/main.py")
+        requireNotNull(main.parentFile).mkdirs()
+        main.writeText("")
+        val link = File(root, "venv/bin/python").toPath()
+        Files.createDirectories(link.parent)
+        val config = File(root, "venv/pyvenv.cfg")
+        config.writeText("home = /old/bin\n")
+
+        Files.createSymbolicLink(link, link.parent.relativize(bash.toPath()))
+        assertThrows(IllegalStateException::class.java) { TermuxRuntime.prepare(layout.staging, "", "") }
+        assertFalse(File(prefix, "bin/hermes").exists())
+
+        Files.delete(link)
+        Files.createSymbolicLink(link, link.parent.relativize(python.toPath()))
+        TermuxRuntime.prepare(layout.staging, "#!/system/bin/sh\r\nset -eu\r\n", "")
+        assertEquals("#!/system/bin/sh\nset -eu\n", File(prefix, "bin/hermes").readText())
+        TermuxRuntime.relocate(layout.staging, layout.rootfs)
+        val installedBin = File(layout.rootfs, "$termuxPrefix/lib/hermes-agent/tools/python/$termuxPrefix/bin")
+        assertEquals("home = ${installedBin.absolutePath}", config.readLines().first())
     }
 
     private fun tempConfig(layout: LocalRuntimeLayout): File {
@@ -76,7 +110,8 @@ class TermuxRuntimeTest {
         val prefix = File(TermuxRuntime.command(layout, layout.rootfs).environment().getValue("PREFIX"))
         assertTrue(File(prefix, "bin/sh").canExecute())
         val root = File(prefix, "lib/hermes-agent")
-        assertTrue(File(root, "venv/pyvenv.cfg").readLines().first().startsWith("home = ${layout.rootfs}/"))
+        val pythonBin = File(root, "tools/python/$termuxPrefix/bin")
+        assertEquals("home = ${pythonBin.absolutePath}", File(root, "venv/pyvenv.cfg").readLines().first())
         assertTrue(File(root, "venv/lib/python3.14/site-packages/certifi/cacert.pem").isFile)
         for (lib in listOf("libandroid-support.so", "libiconv.so", "libreadline.so.8")) {
             assertTrue(File(root, "runtime-libs/lib/$lib").isFile)

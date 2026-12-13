@@ -1,5 +1,6 @@
 #!/system/bin/sh
 # Entry point for the relocated Termux package. No root, shell profiles or package manager.
+# Keep LF line endings. Android's shell treats a trailing CR as part of the option below.
 set -eu
 : "${PREFIX:?}" "${HOME:?}" "${HERMES_HOME:?}" "${TMPDIR:?}"
 root="$PREFIX/lib/hermes-agent"

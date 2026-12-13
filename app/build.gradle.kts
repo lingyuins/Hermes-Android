@@ -19,7 +19,8 @@ android {
     defaultConfig {
         applicationId = "com.xiaoxing.app"
         minSdk = 26
-        // targetSdk 28：允许从应用私有目录启动原生工具；仅适合直接 APK 分发，不上 Google Play。
+        // 直装 APK 需要从应用私有目录执行 Termux 工具。Google Play 的目标版本要求不适用于此分发方式。
+        //noinspection ExpiredTargetSdkVersion
         targetSdk = 28
         versionCode = 7
         versionName = "0.1.0-termux.5"
