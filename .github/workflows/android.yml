@@ -21,9 +21,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Install SDK
-        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'platform-tools'
+        run: |
+          JAVA_HOME="$JAVA_HOME_21_X64" "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-37.0' 'build-tools;36.0.0' 'platform-tools'
       - name: Build and test with verified ARM64 packages
         env:
           TERMUX_TEST_ASSETS: ${{ runner.temp }}/termux-input
