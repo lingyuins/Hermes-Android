@@ -178,15 +178,15 @@ fun HermesInventoryPage(kind: String, vm: HermesViewModel) {
         if (kind == "jobs" && state.schedulerUnavailable) item { RemotePanel {
             Text("本机调度服务未运行。请启动完整网关或切换到可用的远端环境。")
         } }
-        if (kind != "jobs") {
-            val list = if (kind == "model") state.models.filter {
+        if (kind == "model") {
+            val list = state.models.filter {
                 it.id.contains(query.trim(), true) || it.body.contains(query.trim(), true)
-            } else state.skills
+            }
             if (list.isEmpty()) item { RemotePanel { Text("暂无内容，或尚未刷新。") } }
             items(list, key = { "${it.body.length}:${it.body}:${it.id}" }) { row -> RemotePanel {
                 Text(row.title, fontSize = 19.sp)
                 Text(row.body)
-                if (kind == "model") TextButton(
+                TextButton(
                     text = if (state.selectedModel == row.id && state.selectedProvider == row.body) "已选择" else "选择用于后续对话",
                     enabled = !state.busy && (state.active?.local != true || !state.local.busy),
                     onClick = { vm.chooseModel(row.id, row.body) })
@@ -254,11 +254,11 @@ fun HermesInventoryPage(kind: String, vm: HermesViewModel) {
     }
 }
 @Composable
-private fun RemotePanel(content: @Composable ColumnScope.() -> Unit) {
+internal fun RemotePanel(content: @Composable ColumnScope.() -> Unit) {
     Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content) }
 }
 @Composable
-private fun CredentialField(field: TextFieldState, label: String) {
+internal fun CredentialField(field: TextFieldState, label: String) {
     val c = COUITheme.colorScheme
     Text(label, fontSize = 13.sp, color = c.labelSecondary)
     BasicSecureTextField(state = field, textObfuscationMode = TextObfuscationMode.Hidden,
@@ -267,7 +267,7 @@ private fun CredentialField(field: TextFieldState, label: String) {
 }
 
 @Composable
-private fun RemoteField(value: String, change: (String) -> Unit, label: String) {
+internal fun RemoteField(value: String, change: (String) -> Unit, label: String) {
     var field by remember { mutableStateOf(TextFieldValue(value)) }
     if(field.text != value) field = field.copy(text = value)
     TextField(value = field, onValueChange = { field = it; change(it.text) }, label = label, modifier = Modifier.fillMaxWidth())
@@ -413,57 +413,6 @@ private fun ModelSettingsPanel(state: HermesState, vm: HermesViewModel) {
                 secretField.setTextAndPlaceCursorAtEnd("")
             })
             TextButton(text = "收起", enabled = !probing, onClick = { secretField.setTextAndPlaceCursorAtEnd(""); expanded = false })
-        }
-    }
-}
-
-@Composable
-internal fun DashboardSettingsPage(kind: String, vm: HermesViewModel, connect: () -> Unit) {
-    val state by vm.state.collectAsStateWithLifecycle()
-    val env = state.active
-    var selected by remember(kind, env) { mutableStateOf<SettingRow?>(null) }
-    val inputs = remember(kind, env, selected) { mutableStateMapOf<String, TextFieldState>() }
-    val available = state.connected && env?.protocol == ConnectionProtocol.DASHBOARD
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { RemotePanel {
-            if (!available) {
-                Text("请先连接支持此功能的 Hermes Dashboard。")
-                TextButton(text = "运行环境", onClick = connect)
-            } else {
-                Text("${env.baseUrl} · ${env.profile}", fontSize = 14.sp)
-                if (kind == "devices") Text("这里管理消息平台的用户授权，不代表手机硬件配对。")
-                if (kind == "memoryService") Text("切换服务不会上传本机笔记，也不会清空原有记忆。")
-                TextButton(text = "从 Dashboard 刷新", enabled = !state.busy, onClick = {
-                    selected = null; vm.dashboardSettings(kind)
-                })
-            }
-            state.error?.let { Text(it) }
-        } }
-        if (available && state.settingsKind == kind) {
-            if (state.settingsRows.isEmpty()) item { RemotePanel { Text("服务器未返回任何记录。") } }
-            items(state.settingsRows) { row -> RemotePanel {
-                Text(row.title, fontSize = 18.sp)
-                Text(row.detail)
-                if (row.action.isNotBlank() && selected != row) {
-                    TextButton(text = row.action, enabled = !state.busy, onClick = { selected = row })
-                }
-                if (selected == row) {
-                    if (row.fields.isNotEmpty()) {
-                        Text("只填写需要修改的字段，留空保留原值。提交后此平台可能立即上线。")
-                        row.fields.forEach { field ->
-                            CredentialField(inputs.getOrPut(field) { TextFieldState() }, field)
-                        }
-                    }
-                    Text("确认对远端 ${env.profile} 执行「${row.action}」？")
-                    Row {
-                        TextButton(text = "确认提交", enabled = !state.busy, onClick = {
-                            vm.dashboardSettings(kind, row, inputs.mapValues { it.value.text.toString() })
-                            selected = null
-                        })
-                        TextButton(text = "取消", onClick = { selected = null })
-                    }
-                }
-            } }
         }
     }
 }

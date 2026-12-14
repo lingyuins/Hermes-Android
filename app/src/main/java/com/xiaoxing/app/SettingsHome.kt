@@ -66,16 +66,16 @@ internal fun SettingsHome(name: String, remote: HermesState, vm: AppViewModel, o
             }
         }
         item {
-            SettingsGroup("连接器") {
-                Setting(Icons.Outlined.Widgets, "连接应用") { open("apps") }
-                DividerLine()
-                Setting(Icons.Outlined.Devices, "连接设备") { open("devices") }
-                DividerLine()
-                Setting(Icons.Outlined.Memory, "长期记忆服务") { open("memoryService") }
+            SettingsGroup("扩展与连接") {
+                Setting(Icons.Outlined.Widgets, "MCP 服务") { open("apps") }
                 DividerLine()
                 Setting(Icons.Outlined.Extension, "技能") { open("skills") }
                 DividerLine()
-                Setting(Icons.Outlined.Forum, "连接聊天工具") { open("tools") }
+                Setting(Icons.Outlined.Forum, "聊天平台") { open("tools") }
+                DividerLine()
+                Setting(Icons.Outlined.ManageAccounts, "平台用户授权") { open("devices") }
+                DividerLine()
+                Setting(Icons.Outlined.Memory, "长期记忆服务") { open("memoryService") }
             }
         }
         item {

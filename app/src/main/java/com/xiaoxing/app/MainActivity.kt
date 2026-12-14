@@ -123,7 +123,7 @@ private fun AppContent(vm: AppViewModel) {
     }
     val target = activity?.notificationTarget
     val inForm = editing != null || detail != null ||
-        route in setOf("account", "service", "jobs", "model") || route in DashboardSettings.paths
+        route in setOf("account", "service", "jobs", "model", "skills") || route in DashboardSettings.paths
     var deferredNoticeFor by remember { mutableStateOf<Uri?>(null) }
     LaunchedEffect(target, inForm) {
         if (target != null && inForm && target != deferredNoticeFor) {
@@ -285,7 +285,8 @@ private fun AppContent(vm: AppViewModel) {
                         }
                     }
                     route == "service" -> HermesConnectionPage(hermes) { route = "model" }
-                    route in setOf("model", "skills", "jobs") -> HermesInventoryPage(route, hermes)
+                    route == "skills" -> SkillsPage(hermes) { route = "service" }
+                    route in setOf("model", "jobs") -> HermesInventoryPage(route, hermes)
                     route in DashboardSettings.paths -> DashboardSettingsPage(route, hermes) { route = "service" }
                     route == "settings" -> SettingsHome(name, remote, vm, { route = it })
                     route.isNotEmpty() -> SettingsPage(route, vm, remote, notes, { route = it }, { notice = it })
@@ -598,8 +599,8 @@ private fun WindowNotice(message: String, dismiss: () -> Unit) {
 
 private fun routeTitle(route: String): String = when(route) {
     "settings" -> "设置"; "account" -> "个人资料"; "subscription" -> "订阅"; "model" -> "模型"
-    "memoryService" -> "长期记忆服务"; "usage" -> "用量"; "apps" -> "连接应用"; "devices" -> "连接设备"; "skills" -> "技能"
-    "tools" -> "连接聊天工具"; "appearance" -> "外观"; "background" -> "后台优化"
+    "memoryService" -> "长期记忆服务"; "usage" -> "用量"; "apps" -> "MCP 服务"; "devices" -> "平台用户授权"; "skills" -> "技能"
+    "tools" -> "聊天平台"; "appearance" -> "外观"; "background" -> "后台优化"
     "shares" -> "分享链接管理"; "about" -> "关于小星"; "support" -> "联系支持"
     "search" -> "搜索"; "service" -> "运行环境"; "jobs" -> "Hermes 定时任务"; "logs" -> "诊断日志"
     "notifications" -> "消息通知"; else -> "设置"

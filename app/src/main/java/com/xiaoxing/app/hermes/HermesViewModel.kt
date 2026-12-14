@@ -35,7 +35,7 @@ data class HermesState(
     val runStatus: String = "", val output: String = "", val events: List<String> = emptyList(), val lastSeq: Long = -1,
     val pending: Boolean = false, val models: List<RemoteRow> = emptyList(),
     val selectedModel: String = "", val selectedProvider: String = "", val approval: String? = null,
-    val skills: List<RemoteRow> = emptyList(), val jobs: List<RemoteJob> = emptyList(), val jobHistoryId: String? = null,
+    val skills: SkillState = SkillState(), val jobs: List<RemoteJob> = emptyList(), val jobHistoryId: String? = null,
     val jobHistory: List<JobExecution> = emptyList(), val editingJob: RemoteJob? = null, val error: String? = null,
     val runtimeSessionId: String = "", val replayEpoch: String = "", val draft: String = "",
     val profiles: List<String> = emptyList(), val segmentOffsets: Map<String, Int> = emptyMap(),
@@ -48,6 +48,7 @@ data class HermesState(
     val modelError: String? = null,
     val modelBusy: Boolean = false,
     val settingsKind: String = "", val settingsRows: List<SettingRow> = emptyList(),
+    val settingsNotice: String = "", val settingsRevision: Long = 0, val connectionCheck: ConnectionCheck? = null,
     val local: LocalRuntimeStatus = LocalRuntimeStatus()) {
     val schedulerUnavailable: Boolean
         get() = active?.local == true && (local.phase != LocalPhase.Running || local.apiOnly)
@@ -62,6 +63,8 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var generation = 0
     private var observer: Job? = null
     private var operation: Job? = null
+    private var skillWatcher: Job? = null
+    private val skillTasks = mutableMapOf<ChatScope, SkillTask>()
     private var checkpoint: Job? = null
     private var streamApi: RemoteConnection? = null
     private var connection: RemoteConnection? = null
@@ -96,6 +99,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             val environments = store.environments().map(::canonical)
             val active = environments.find { it.id == store.active() }
             mutable.value = HermesState(environments = environments, active = active)
+            active?.let { restoreSkillTask(scope(it)) }
             restore(active)
             val installed = engine.isInstalled()
             localStatus {
@@ -237,7 +241,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             catch (cancel: CancellationException) { throw cancel }
             catch (e: Exception) {
                 if (epoch == generation) {
-                    val message = e.message ?: "请求失败"
+                    val message = if (e is org.json.JSONException) "服务端返回的数据格式异常" else e.message ?: "请求失败"
                     change { it.copy(error = message, modelError = if (it.modelBusy && it.modelError == null) message else it.modelError) }
                 }
             }
@@ -291,7 +295,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private fun detach() {
         retention = 0
         synchronized(diskLock) { generation++; persistedMessages = null }
-        checkpoint?.cancel(); operation?.cancel(); observer?.cancel()
+        checkpoint?.cancel(); operation?.cancel(); observer?.cancel(); skillWatcher?.cancel()
         streamApi?.close(); streamApi = null; connection?.close(); connection = null
         bufferedEvents.clear(); resuming = false; sessionOffset = 0; messageOffset = 0
     }
@@ -302,7 +306,10 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         store.activate(id)
         val environments = store.environments().map(::canonical)
         val local = mutable.value.local
-        mutable.value = HermesState(environments = environments, active = environments.find { it.id == id }, local = local)
+        val active = environments.find { it.id == id }
+        val task = active?.let { skillTasks[scope(it)] }
+        mutable.value = HermesState(environments = environments, active = active, local = local, skills = SkillState(task = task))
+        active?.let { restoreSkillTask(scope(it)) }
         try { restore(mutable.value.active) } catch (_: Exception) { change { it.copy(error = "恢复环境失败") } }
         syncLocalRuntime()
         if (mutable.value.active?.local == true && (engine.isInstalled() || engine.needsUpgrade())) localStart()
@@ -330,6 +337,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
                 localStatus { it.advance(LocalPhase.Stopping, "移除环境，正在停止本机网关") }
             }
             store.remove(id)
+            skillTasks.keys.removeAll { it.environmentId == id }
             synchronized(diskLock) { history.removeEnvironment(id) }
             change { it.copy(environments = store.environments().map(::canonical)) }
         } catch (_: Exception) { change { it.copy(error = "移除环境失败") } }
@@ -749,11 +757,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun discover(kind: String) = action { client ->
         when (kind) {
-            "skills" -> {
-                val result = request(client, "GET", if (client.dashboard != null) "api/skills" else "v1/skills")
-                val data = result.optJSONArray("skills") ?: result.optJSONArray("data") ?: result.optJSONArray("items") ?: JSONArray()
-                change { it.copy(skills = rows(data) { row -> RemoteRow(row.optString("name"), row.optString("name"), row.optString("description")) }) }
-            }
+            "skills" -> loadSkills(client, SkillTab.INSTALLED)
             "jobs" -> loadJobs(client)
             "model" -> {
                 val result = request(client, "GET", "api/model/options")
@@ -776,6 +780,217 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    private suspend fun loadSkills(client: RemoteConnection, tab: SkillTab, query: String = "") {
+        require(mutable.value.skills.task == null && mutable.value.skills.taskUncertain == null) { "请先核实后台技能任务" }
+        val epoch = generation
+        change { it.copy(skills = SkillState(tab = tab, query = query)) }
+        val result = withContext(Dispatchers.IO) { HermesSkills.load(client, tab, query) }
+        checkCurrent(epoch)
+        change { it.copy(skills = result) }
+    }
+
+    private fun persistSkillTask(taskScope: ChatScope, task: SkillTask?, uncertain: String? = null) {
+        if (task == null && uncertain == null) {
+            store.skillTask(taskScope.environmentId, taskScope.profile, null)
+            return
+        }
+        val json = JSONObject()
+        if (task != null) json.put("name", task.name).put("pid", task.pid).put("label", task.label)
+        if (uncertain != null) json.put("uncertain", uncertain)
+        store.skillTask(taskScope.environmentId, taskScope.profile, json)
+    }
+
+    private fun restoreSkillTask(taskScope: ChatScope) {
+        val saved = runCatching { store.skillTask(taskScope.environmentId, taskScope.profile) }.getOrNull() ?: return
+        if (saved.length() == 0) return
+        val uncertain = saved.optString("uncertain")
+        if (uncertain.isNotBlank()) {
+            change { it.copy(skills = SkillState(taskUncertain = uncertain)) }
+            return
+        }
+        val task = runCatching {
+            SkillTask(saved.getString("name"), saved.getInt("pid"), saved.getString("label"))
+        }.getOrNull()
+        if (task == null) {
+            runCatching { store.skillTask(taskScope.environmentId, taskScope.profile, null) }
+            return
+        }
+        skillTasks[taskScope] = task
+        change { it.copy(skills = SkillState(task = task, notice = "恢复了待核实的后台任务")) }
+    }
+
+    fun browseSkills(tab: SkillTab, query: String = "") = action { client ->
+        require(client.dashboard != null && mutable.value.connected) { "请先连接 Dashboard" }
+        loadSkills(client, tab, query)
+    }
+
+    fun previewSkill(skill: SkillEntry) = action { client ->
+        val current = mutable.value.skills
+        require(current.task == null && current.taskUncertain == null && skill in current.entries.orEmpty()) { "请重新刷新技能列表" }
+        require(current.tab == SkillTab.INSTALLED || skill.identifier.isNotEmpty()) { "此技能缺少标识" }
+        val epoch = generation
+        change { it.copy(skills = current.copy(preview = null)) }
+        val preview = if (client.dashboard == null) SkillPreview(skill, "") else {
+            val dashboard = client.dashboard
+            val content = withContext(Dispatchers.IO) { HermesSkills.preview(dashboard, skill) }
+            checkCurrent(epoch)
+            if (current.tab == SkillTab.INSTALLED || skill.installed) content
+            else withContext(Dispatchers.IO) { HermesSkills.scan(dashboard, skill) }.copy(content = content.content)
+        }
+        checkCurrent(epoch)
+        change { it.copy(skills = it.skills.copy(preview = preview)) }
+    }
+
+    fun closeSkillPreview() {
+        if (!mutable.value.busy) change { it.copy(skills = it.skills.copy(preview = null)) }
+    }
+
+    fun submitSkill(expectedScope: ChatScope, command: SkillCommand, skill: SkillEntry?) = action { client ->
+        val dashboard = client.dashboard ?: error("请先选择 Dashboard")
+        val state = mutable.value
+        require(state.connected && scope(client.environment) == expectedScope) { "运行环境已变化，请刷新技能列表" }
+        if (command == SkillCommand.ENABLE || command == SkillCommand.DISABLE) {
+            val selected = checkNotNull(skill) { "请先选择技能" }
+            val epoch = generation
+            withContext(Dispatchers.IO) { HermesSkills.submitToggle(dashboard, selected, expectedScope.profile, command) }
+            checkCurrent(epoch)
+            val refreshed = try {
+                withContext(Dispatchers.IO) { HermesSkills.load(client, SkillTab.INSTALLED) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                change { it.copy(skills = SkillState(notice = "${selected.name} 已${command.label}，列表刷新失败，请重新刷新。")) }
+                return@action
+            }
+            change { it.copy(skills = refreshed.copy(notice = "${selected.name} 已${command.label}")) }
+            return@action
+        }
+        val epoch = generation
+        val label = command.label + skill?.let { entry -> " ${entry.name}" }.orEmpty()
+        val submissionStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val task = try {
+            withContext(Dispatchers.IO) {
+                HermesSkills.submit(dashboard, expectedScope.profile, state.skills, command, skill) {
+                    persistSkillTask(expectedScope, null, label)
+                    submissionStarted.set(true)
+                }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (failure: DashboardHttpException) {
+            if (!submissionStarted.get()) throw failure
+            if (failure.statusCode in 400..499 && failure.statusCode !in setOf(408, 429)) {
+                runCatching { persistSkillTask(expectedScope, null) }
+                throw failure
+            }
+            change { it.copy(skills = SkillState(taskUncertain = label)) }
+            return@action
+        } catch (_: IOException) {
+            if (!submissionStarted.get()) throw IOException("无法保存技能任务状态，未提交请求")
+            persistSkillTask(expectedScope, null, label)
+            change { it.copy(skills = SkillState(taskUncertain = label)) }
+            return@action
+        } catch (_: org.json.JSONException) {
+            if (!submissionStarted.get()) throw IllegalStateException("无法保存技能任务状态，未提交请求")
+            persistSkillTask(expectedScope, null, label)
+            change { it.copy(skills = SkillState(taskUncertain = label)) }
+            return@action
+        } catch (_: IllegalStateException) {
+            if (!submissionStarted.get()) throw IllegalStateException("无法保存技能任务状态，未提交请求")
+            persistSkillTask(expectedScope, null, label)
+            change { it.copy(skills = SkillState(taskUncertain = label)) }
+            return@action
+        }
+        checkCurrent(epoch)
+        if (task == null) {
+            refreshAfterSkillChange(client, "${skill?.name} 已${command.label}")
+        } else {
+            skillTasks[expectedScope] = task
+            try {
+                persistSkillTask(expectedScope, task)
+            } catch (_: Exception) {
+                change { it.copy(skills = SkillState(taskUncertain = task.label)) }
+                return@action
+            }
+            change { it.copy(skills = SkillState(task = task)) }
+            watchSkillTask(client, task)
+        }
+    }
+
+    fun checkSkillTask() = action { client ->
+        val state = mutable.value
+        val task = state.skills.task ?: return@action
+        require(state.connected && client.dashboard != null && !state.skills.polling)
+        watchSkillTask(client, task)
+    }
+
+    fun refreshVerifiedSkills() = action { client ->
+        val skills = mutable.value.skills
+        require((skills.task != null || skills.taskUncertain != null) && !skills.polling &&
+            client.dashboard != null && mutable.value.connected)
+        val epoch = generation
+        val result = withContext(Dispatchers.IO) { HermesSkills.load(client, SkillTab.INSTALLED) }
+        checkCurrent(epoch)
+        skillTasks.remove(scope(client.environment))
+        persistSkillTask(scope(client.environment), null)
+        change { it.copy(skills = result.copy(notice = result.notice.ifBlank { "已核实状态并刷新技能列表" })) }
+    }
+
+    fun clearVerifiedSkillTask() = action { client ->
+        val skills = mutable.value.skills
+        require(skills.taskUncertain != null && client.dashboard != null && mutable.value.connected)
+        val epoch = generation
+        val result = withContext(Dispatchers.IO) { HermesSkills.load(client, SkillTab.INSTALLED) }
+        checkCurrent(epoch)
+        skillTasks.remove(scope(client.environment))
+        persistSkillTask(scope(client.environment), null)
+        change { it.copy(skills = result.copy(notice = "已核实状态并刷新技能列表")) }
+    }
+
+    // Status requests use the captured connection and never block the chat or other settings pages.
+    private fun watchSkillTask(client: RemoteConnection, task: SkillTask) {
+        val epoch = generation
+        val dashboard = checkNotNull(client.dashboard)
+        change { it.copy(skills = SkillState(task = task, polling = true)) }
+        skillWatcher = viewModelScope.launch {
+            try {
+                repeat(15) { attempt ->
+                    if (attempt > 0) delay(1000)
+                    val code = withContext(Dispatchers.IO) { HermesSkills.exitCode(dashboard, task) }
+                    checkCurrent(epoch)
+                    if (code != null) {
+                        skillTasks.remove(scope(client.environment))
+                        persistSkillTask(scope(client.environment), null)
+                        val notice = if (code == 0) "${task.label}任务已完成" else "${task.label}失败，退出码 $code。请在 Dashboard 查看详情。"
+                        refreshAfterSkillChange(client, notice)
+                        return@launch
+                    }
+                }
+                change { it.copy(skills = SkillState(task = task, notice = "任务仍在运行，可稍后继续查询。")) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (epoch == generation) change {
+                    it.copy(skills = SkillState(task = task, notice = "暂时无法核实任务结果，请继续查询或在 Dashboard 核实。"))
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshAfterSkillChange(client: RemoteConnection, notice: String) {
+        val epoch = generation
+        val result = try {
+            withContext(Dispatchers.IO) { HermesSkills.load(client, SkillTab.INSTALLED) }.copy(notice = notice)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            SkillState(notice = "$notice 列表刷新失败，请重新刷新。")
+        }
+        checkCurrent(epoch)
+        change { it.copy(skills = result) }
+    }
+
     fun chooseModel(model: String, provider: String) = action { client ->
         if (client.dashboard != null) request(client, "POST", "api/model/set",
             JSONObject().put("scope", "profile").put("provider", provider).put("model", model))
@@ -965,21 +1180,69 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         HermesRuntimeService.restart(getApplication(), token)
     }
 
-    fun dashboardSettings(kind: String, row: SettingRow? = null, values: Map<String, String> = emptyMap()) = action { client ->
-        val state = mutable.value
-        val dashboard = client.dashboard ?: error("请先选择 Dashboard")
-        require(state.connected) { "请先连接 Dashboard" }
-        if (row != null) {
-            require(state.settingsKind == kind && row in state.settingsRows && row.action.isNotEmpty())
-            val epoch = generation
-            withContext(Dispatchers.IO) { DashboardSettings.update(dashboard, client.environment.profile, kind, row, values) }
-            checkCurrent(epoch)
-            change { it.copy(settingsKind = "", settingsRows = emptyList()) }
-        }
+    private suspend fun loadSettings(client: RemoteConnection, kind: String) {
         val data = request(client, "GET", DashboardSettings.paths.getValue(kind))
         val rows = DashboardSettings.rows(kind, data)
         change { it.copy(settingsKind = kind, settingsRows = rows) }
     }
+
+    private fun settingsAction(kind: String, expectedScope: ChatScope, write: (DashboardClient) -> String) = action { client ->
+        val state = mutable.value
+        val dashboard = client.dashboard ?: error("请先选择 Dashboard")
+        require(state.connected && scope(client.environment) == expectedScope && state.settingsKind == kind) {
+            "运行环境已变化，请重新刷新"
+        }
+        val epoch = generation
+        change { it.copy(settingsNotice = "") }
+        val notice = try {
+            withContext(Dispatchers.IO) { write(dashboard) }
+        } catch (failure: DashboardHttpException) {
+            throw failure
+        } catch (_: IOException) {
+            error("暂时无法确认提交结果，请先刷新并核实服务端状态。")
+        }
+        checkCurrent(epoch)
+        change { it.copy(settingsRows = emptyList(), settingsKind = "", settingsNotice = notice,
+            settingsRevision = it.settingsRevision + 1, connectionCheck = null) }
+        try {
+            loadSettings(client, kind)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            error("$notice 列表刷新失败，请重新刷新。")
+        }
+    }
+
+    fun dashboardSettings(kind: String) = action { client ->
+        require(client.dashboard != null && mutable.value.connected) { "请先连接 Dashboard" }
+        change { it.copy(settingsKind = "", settingsRows = emptyList(), settingsNotice = "", connectionCheck = null) }
+        loadSettings(client, kind)
+    }
+
+    fun testConnection(kind: String, row: SettingRow) = action { client ->
+        val state = mutable.value
+        val dashboard = client.dashboard ?: error("请先选择 Dashboard")
+        require(state.connected && state.settingsKind == kind && row in state.settingsRows) { "请刷新当前列表" }
+        change { it.copy(connectionCheck = null, settingsNotice = "") }
+        val epoch = generation
+        val result = withContext(Dispatchers.IO) { DashboardSettings.test(dashboard, kind, row) }
+        checkCurrent(epoch)
+        change { it.copy(connectionCheck = result) }
+    }
+
+    fun updateSetting(scope: ChatScope, kind: String, row: SettingRow, operation: SettingAction,
+                      values: Map<String, String> = emptyMap(), filter: McpToolFilter? = null) =
+        settingsAction(kind, scope) { dashboard ->
+            require(row in mutable.value.settingsRows) { "记录已变化，请重新刷新" }
+            DashboardSettings.update(dashboard, scope.profile, kind, row, values, operation, filter)
+        }
+
+    fun addMcpServer(scope: ChatScope, name: String, url: String, token: String) =
+        settingsAction("apps", scope) { dashboard ->
+            require(mutable.value.settingsRows.none { it.target == name.trim() }) { "该名称已存在" }
+            DashboardMcp.create(dashboard, scope.profile, name, url, token)
+            "已添加 ${name.trim()}，可测试连接。"
+        }
 
     fun readDashboardModels() = action { client ->
         require(client.dashboard != null && mutable.value.connected) { "请先连接 Dashboard" }

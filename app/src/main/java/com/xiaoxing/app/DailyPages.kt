@@ -96,7 +96,7 @@ internal fun MemoryPage(notes: List<Note>, showHero: Boolean, hide: () -> Unit, 
                 Text("记下偏好和约定。导入的内容只保存在本机。", Modifier.padding(bottom = 5.dp),
                     fontSize = 12.sp, color = if (COUITheme.colorScheme.isDark) Color.White else Color(0xff153d60))
                 MemoryAction(Icons.Outlined.UploadFile, Color(0xffebe6fb), "上传文件", importText)
-                MemoryAction(Icons.Outlined.Route, Color(0xffe5f5e9), "设置连接应用", apps)
+                MemoryAction(Icons.Outlined.Route, Color(0xffe5f5e9), "管理 MCP 服务", apps)
                 MemoryAction(Icons.Outlined.ChatBubbleOutline, Color(0xffe2effc), "和小星聊聊", chat)
                 Spacer(Modifier.height(0.dp))
             }

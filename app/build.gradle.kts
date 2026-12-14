@@ -21,8 +21,8 @@ android {
         // 直装 APK 需要从应用私有目录执行 Termux 工具。Google Play 的目标版本要求不适用于此分发方式。
         //noinspection ExpiredTargetSdkVersion
         targetSdk = 28
-        versionCode = 11
-        versionName = "0.1.4"
+        versionCode = 12
+        versionName = "0.1.5"
         applicationIdSuffix = if (previewUi) ".previewui" else if (isolatedTest) ".nativecheck" else ".nativebeta"
         manifestPlaceholders["appLabel"] = if (previewUi) "小星·界面预览" else if (isolatedTest) "小星·修复测试版" else "小星·原生版"
         buildConfigField("boolean", "OFFLINE_TERMUX", (termuxAssets != null).toString())

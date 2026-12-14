@@ -64,10 +64,20 @@ class EnvironmentStore(context: Context) {
     fun cookies(id: String, value: String) { check(prefs.edit().putString("cookies:$id", encrypt(value)).commit()) }
     private fun stateKey(id: String, profile: String): String =
         if (profile == "default") "state:$id" else "state:$id:${java.net.URLEncoder.encode(profile, "UTF-8")}"
+    private fun skillTaskKey(id: String, profile: String): String =
+        "skill-task:$id:${java.net.URLEncoder.encode(profile, "UTF-8")}"
     fun state(id: String, profile: String = "default"): JSONObject =
         prefs.getString(stateKey(id, profile), null)?.let { JSONObject(decrypt(it)) } ?: JSONObject()
     fun state(id: String, value: JSONObject, profile: String = "default") {
         check(prefs.edit().putString(stateKey(id, profile), encrypt(value.toString())).commit())
+    }
+    fun skillTask(id: String, profile: String): JSONObject =
+        prefs.getString(skillTaskKey(id, profile), null)?.let { JSONObject(decrypt(it)) } ?: JSONObject()
+    fun skillTask(id: String, profile: String, value: JSONObject?) {
+        val edit = prefs.edit()
+        if (value == null) edit.remove(skillTaskKey(id, profile))
+        else edit.putString(skillTaskKey(id, profile), encrypt(value.toString()))
+        check(edit.commit())
     }
     private fun encodeEnvironment(environment: Environment): JSONObject = JSONObject()
         .put("id", environment.id).put("name", environment.name).put("base", environment.baseUrl)
@@ -76,7 +86,7 @@ class EnvironmentStore(context: Context) {
         val json = JSONArray()
         environments().filterNot { it.id == id }.forEach { json.put(encodeEnvironment(it)) }
         val edit = prefs.edit().putString("environments", json.toString()).remove("token:$id").remove("cookies:$id")
-        prefs.all.keys.filter { it == "state:$id" || it.startsWith("state:$id:") }.forEach(edit::remove)
+        prefs.all.keys.filter { it == "state:$id" || it.startsWith("state:$id:") || it.startsWith("skill-task:$id:") }.forEach(edit::remove)
         if (active() == id) edit.remove("active")
         check(edit.commit())
     }
