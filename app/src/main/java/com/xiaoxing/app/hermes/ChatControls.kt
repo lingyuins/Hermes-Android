@@ -48,6 +48,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import io.github.suqi8.coui.kmp.theme.COUITheme
 
 @Composable
@@ -194,7 +198,8 @@ private fun SessionSheet(state: HermesState, vm: HermesViewModel, search: () -> 
 }
 
 @Composable
-internal fun ChatComposer(state: HermesState, vm: HermesViewModel, ready: Boolean, localText: String,
+internal fun ChatComposer(state: HermesState, vm: HermesViewModel, speaker: ReplySpeaker, visible: Boolean,
+                          ready: Boolean, localText: String,
                           changeLocal: (String) -> Unit, save: () -> Unit, importText: () -> Unit, model: () -> Unit) {
     val c = COUITheme.colorScheme
     val local = state.active == null
@@ -206,21 +211,98 @@ internal fun ChatComposer(state: HermesState, vm: HermesViewModel, ready: Boolea
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_PROMPT, "和小星说点什么")
+            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
     }
-    val speechAvailable = remember(context) { speechIntent.resolveActivity(context.packageManager) != null }
+    var speechAvailable by remember(context) { mutableStateOf(speechIntent.resolveActivity(context.packageManager) != null) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    var voice by rememberSaveable { mutableStateOf(speechAvailable && text.isEmpty()) }
+    var voice by rememberSaveable(state.active?.id, state.active?.profile) { mutableStateOf(speechAvailable && text.isEmpty()) }
     var speechTarget by rememberSaveable { mutableStateOf<String?>(null) }
-    val target = "${state.active?.id}/${state.active?.profile}/${state.sessionId}"
+    var replaceFrom by rememberSaveable { mutableIntStateOf(0) }
+    var lastInput by remember(state.active?.id, state.active?.profile, state.sessionId) { mutableStateOf<Dictation?>(null) }
+    var continuousSession by remember(state.active?.id, state.active?.profile) { mutableStateOf<String?>(null) }
+    var inputError by remember(state.active, state.sessionId) { mutableStateOf<String?>(null) }
     var focusAfterSwitch by remember { mutableStateOf(false) }
+    fun setText(value: String) {
+        if (local) changeLocal(value) else vm.setDraft(value)
+    }
     val speech = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val words = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-        if (result.resultCode == Activity.RESULT_OK && !words.isNullOrBlank() && speechTarget == target) {
-            if (local) changeLocal(text + words) else vm.setDraft(text + words)
+        val target = speechTarget
+        speechTarget = null
+        val current = vm.state.value
+        val draft = if (current.active == null) localText else current.draft
+        if (target == null || !visible || target != current.dictationKey(draft)) {
+            continuousSession = null
+            return@rememberLauncherForActivityResult
+        }
+        val input = current.recognizedDraft(target, draft, replaceFrom,
+            result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS))
+        if (result.resultCode == Activity.RESULT_OK && input != null) {
+            val autoSend = current.continuousDictationText(continuousSession, input)
+            if (autoSend != null) {
+                lastInput = null
+                voice = true
+                vm.send(autoSend)
+            } else {
+                continuousSession = null
+                if (current.active == null) changeLocal(input.text) else vm.setDraft(input.text)
+                lastInput = input
+                voice = false
+            }
+        } else {
+            continuousSession = null
+            if (result.resultCode != Activity.RESULT_CANCELED) inputError = "没有识别到文字，请重新录入。"
+        }
+    }
+    fun listen(draft: String = text, from: Int = draft.length) {
+        if (speechTarget != null || !visible || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        speaker.stop()
+        keyboard?.hide()
+        inputError = null
+        speechTarget = vm.state.value.dictationKey(draft)
+        replaceFrom = from
+        try {
+            speech.launch(speechIntent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            speechAvailable = false
+            inputError = "请先安装或启用系统语音识别服务。"
+        } catch (_: SecurityException) {
+            inputError = "请检查系统语音识别服务的麦克风权限。"
+        }
+        if (inputError != null) {
+            speechTarget = null
+            continuousSession = null
             voice = false
         }
-        speechTarget = null
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        if (speechTarget == null) continuousSession = null
+    }
+    LaunchedEffect(state.sessionId, state.connected, visible, speaker.error) {
+        if (!visible || !state.connected || speaker.error != null) continuousSession = null
+        else if (continuousSession == "" && state.sessionId.isNotEmpty()) continuousSession = state.sessionId
+        else if (continuousSession != state.sessionId) continuousSession = null
+    }
+    LaunchedEffect(text) {
+        if (lastInput?.text != text) lastInput = null
+    }
+    LaunchedEffect(vm, lifecycle, visible, state.active) {
+        if (!visible || local) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.liveReplies.collect { reply ->
+                val current = vm.state.value
+                if (reply.scope != current.active?.let { ChatScope(it.id, it.profile) } ||
+                    reply.session != current.sessionId || speechTarget != null ||
+                    !speaker.automatic && continuousSession == null
+                ) return@collect
+                speaker.read(reply.text) {
+                    val latest = vm.state.value
+                    if (continuousSession == reply.session && latest.sessionId == reply.session &&
+                        latest.draft.isEmpty() && vm.canSubmit()) listen("")
+                }
+            }
+        }
     }
     val hint = when {
         local -> "写下想法，仅存本机"
@@ -229,7 +311,32 @@ internal fun ChatComposer(state: HermesState, vm: HermesViewModel, ready: Boolea
         !vm.canSubmit() -> "写下下一条消息…"
         else -> "给小星发消息…"
     }
-    val showVoice = voice && speechAvailable && text.isEmpty() && !stop && (ready || !local)
+    val canListen = !stop && speechAvailable && (ready || !local) && speechTarget == null
+    val showVoice = voice && canListen && text.isEmpty()
+    val input = lastInput?.takeIf { it.text == text }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        SpeechBar(speaker, if (canListen) ({ listen() }) else null)
+        inputError?.let { message ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(message, Modifier.weight(1f), color = ink(), fontSize = 13.sp)
+                ChatIcon(Icons.Outlined.Close, "关闭语音提示") { inputError = null }
+            }
+        }
+        if (continuousSession != null || input != null && canListen) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (continuousSession != null) ActionLabel("结束连续对话") {
+                    continuousSession = null
+                    speaker.stop()
+                }
+                if (continuousSession != null) Text("回复朗读完成后会继续录音，识别结果将直接发送。",
+                    color = muted(), fontSize = 12.sp)
+                if (input != null && canListen) {
+                    ActionLabel("重录") { listen(text, input.prefix.length) }
+                    ActionLabel("撤销本段") { lastInput = null; setText(input.prefix) }
+                }
+            }
+        }
+    }
     val shape = RoundedCornerShape(26.dp)
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)
         .shadow(5.dp, shape, ambientColor = Color.Black.copy(.2f), spotColor = Color.Black.copy(.16f))
@@ -237,19 +344,18 @@ internal fun ChatComposer(state: HermesState, vm: HermesViewModel, ready: Boolea
         if (local) ChatIcon(Icons.Outlined.Add, "导入文本到本地记忆", ready, onClick = importText)
         else ChatIcon(Icons.Outlined.Tune, "选择模型", onClick = model)
         if (showVoice) {
-            Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(shape).clickable {
-                speechTarget = target
-                try { speech.launch(speechIntent) }
-                catch (_: android.content.ActivityNotFoundException) { voice = false; speechTarget = null }
-                catch (_: SecurityException) { voice = false; speechTarget = null }
-            }, contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(shape).clickable { listen() },
+                contentAlignment = Alignment.Center) {
                 Text("点按说话", color = ink(), fontWeight = FontWeight.Medium, fontSize = 16.sp)
+            }
+            if (continuousSession == null && vm.canSubmit()) {
+                ActionLabel("连续对话 · 自动发送") { continuousSession = state.sessionId; listen() }
             }
             ChatIcon(Icons.Outlined.Keyboard, "键盘输入") { voice = false; focusAfterSwitch = true }
         } else {
-            key(state.active?.id, state.active?.profile) {
+            key(state.active?.id, state.active?.profile, state.sessionId) {
                 val draft = remember { TextFieldState(text) }
-                val writeDraft by rememberUpdatedState(if (local) changeLocal else vm::setDraft)
+                val writeDraft by rememberUpdatedState(::setText)
                 val external by rememberUpdatedState(text)
                 LaunchedEffect(draft) {
                     snapshotFlow { draft.text.toString() }.collect { value ->
@@ -275,10 +381,12 @@ internal fun ChatComposer(state: HermesState, vm: HermesViewModel, ready: Boolea
             LaunchedEffect(focusAfterSwitch) {
                 if (focusAfterSwitch) { focus.requestFocus(); keyboard?.show(); focusAfterSwitch = false }
             }
-            if (!stop && text.isEmpty() && speechAvailable) {
+            if (canListen && text.isEmpty()) {
                 ChatIcon(Icons.Outlined.MicNone, "切换到语音输入") { keyboard?.hide(); voice = true }
             } else {
+                if (canListen) ChatIcon(Icons.Outlined.MicNone, "追加语音输入") { listen() }
                 Box(Modifier.size(48.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button) {
+                    speaker.stop()
                     when { stop -> vm.stop(); local -> save(); else -> vm.send(text.trim()) }
                 }, contentAlignment = Alignment.Center) {
                     Box(Modifier.size(38.dp).background(if (enabled) c.primary else ink().copy(.08f),

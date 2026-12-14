@@ -62,10 +62,10 @@ class LocalRuntimeEngine(private val context: Context) {
     fun runtimeCheckSummary(): String = runtimeCheckSummary
 
     private fun recordRuntimeWarning(detail: String) {
-        runtimeWarning = detail
+        runtimeWarning = LocalRuntimeStatus.redact(detail).take(500)
         val file = File(layout.logs, "runtime.log")
         val existing = if (file.isFile) file.readText() else ""
-        RuntimeLog.drain((existing + RuntimeLog.redact("运行时升级失败，保留原版本：$detail") + "\n")
+        RuntimeLog.drain((existing + RuntimeLog.redact("运行时升级失败，保留原版本：$runtimeWarning") + "\n")
             .takeLast(256 * 1024).byteInputStream(), file)
     }
 

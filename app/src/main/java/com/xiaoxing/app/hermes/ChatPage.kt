@@ -44,7 +44,7 @@ import org.json.JSONObject
 
 @Composable
 internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, notes: List<Note>, compact: Boolean,
-                      reply: (String) -> Unit, capture: (String, String, NoteKind) -> Boolean,
+                      read: (String) -> Unit, reply: (String) -> Unit, capture: (String, String, NoteKind) -> Boolean,
                       openNote: (Note) -> Unit, environment: () -> Unit) {
     val local = state.active == null
     val records = remember(notes, local) {
@@ -90,10 +90,12 @@ internal fun ChatPage(state: HermesState, vm: HermesViewModel, name: String, not
                     if (hasTask) item("task") {
                         CompositionLocalProvider(LocalContentColor provides c.labelPrimary) { TaskPanel(state, vm) }
                     }
-                    tail.reply?.let { body -> item("reply") { Message("assistant", body, reply = reply, capture = capture) } }
+                    tail.reply?.let { body -> item("reply") {
+                        Message("assistant", body, read = read, reply = reply, capture = capture)
+                    } }
                     tail.prompt?.let { body -> item("prompt") { Message("user", body, reply = reply, capture = capture) } }
                     items(state.messages.asReversed(), key = { "message:${it.id}" }) { row ->
-                        Message(row.title, row.body, reply = reply, capture = capture)
+                        Message(row.title, row.body, read = read, reply = reply, capture = capture)
                     }
                     items(records, key = { "local:${it.id}" }) { note ->
                         Message("user", note.title, note.updated, open = { openNote(note) }, source = "本机记录",
@@ -157,6 +159,7 @@ private fun ColumnScope.Welcome(name: String, local: Boolean, connected: Boolean
 @Composable
 private fun Message(role: String, body: String, time: String? = null, open: (() -> Unit)? = null,
                     source: String = if (role == "user") "我说" else "小星回复",
+                    read: ((String) -> Unit)? = null,
                     reply: (String) -> Unit, capture: (String, String, NoteKind) -> Boolean) {
     val mine = role == "user"
     val bubble = if (!mine) paper() else if (COUITheme.colorScheme.isDark) Color(0xff225580) else Color(0xffd6efff)
@@ -223,7 +226,17 @@ private fun Message(role: String, body: String, time: String? = null, open: (() 
                 }
             }
         }
-        if (!mine && body.isNotBlank()) CopyReply(body, clipboard)
+        if (!mine && body.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
+            CopyReply(body, clipboard)
+            if (role == "assistant" && read != null) {
+                val color = COUITheme.colorScheme.labelSecondary
+                Row(Modifier.clip(RoundedCornerShape(12.dp)).clickable { read(body) }
+                    .padding(horizontal = 8.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.VolumeUp, null, Modifier.size(16.dp), tint = color)
+                    Text("朗读", Modifier.padding(start = 5.dp), fontSize = 12.sp, color = color)
+                }
+            }
+        }
     }
 }
 

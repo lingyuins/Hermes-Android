@@ -15,6 +15,8 @@ import com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus
 import com.xiaoxing.app.NotificationCenter
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
@@ -49,6 +51,7 @@ data class HermesState(
     val modelBusy: Boolean = false,
     val settingsKind: String = "", val settingsRows: List<SettingRow> = emptyList(),
     val settingsNotice: String = "", val settingsRevision: Long = 0, val connectionCheck: ConnectionCheck? = null,
+    val usage: DashboardUsageReport? = null,
     val local: LocalRuntimeStatus = LocalRuntimeStatus()) {
     val schedulerUnavailable: Boolean
         get() = active?.local == true && (local.phase != LocalPhase.Running || local.apiOnly)
@@ -60,6 +63,9 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private val engine = LocalRuntimeEngine(app)
     private val mutable = MutableStateFlow(HermesState())
     val state = mutable.asStateFlow()
+    private val replyTracker = LiveReplyTracker()
+    private val completedReplies = MutableSharedFlow<LiveReply>(extraBufferCapacity = 1)
+    internal val liveReplies = completedReplies.asSharedFlow()
     @Volatile private var generation = 0
     private var observer: Job? = null
     private var operation: Job? = null
@@ -89,6 +95,7 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
     private fun change(block: (HermesState) -> HermesState) {
         val previous = mutable.value
         mutable.update(block)
+        replyTracker.update(previous, mutable.value, resuming)?.let { completedReplies.tryEmit(it) }
         if (!resuming) NotificationCenter.chatChanged(getApplication(), previous, mutable.value)
     }
     init {
@@ -1217,6 +1224,19 @@ class HermesViewModel(app: Application) : AndroidViewModel(app) {
         require(client.dashboard != null && mutable.value.connected) { "请先连接 Dashboard" }
         change { it.copy(settingsKind = "", settingsRows = emptyList(), settingsNotice = "", connectionCheck = null) }
         loadSettings(client, kind)
+    }
+
+    fun dashboardUsage(days: Int, refresh: Boolean = false) = action { client ->
+        val env = mutable.value.active ?: error("请先选择运行环境")
+        require(client.dashboard != null && env.protocol == ConnectionProtocol.DASHBOARD && mutable.value.connected) {
+            "请先连接 Hermes Dashboard"
+        }
+        val old = mutable.value.usage
+        if (!refresh && old?.environmentId == env.id && old.profile == env.profile && old.days == days) return@action
+        val epoch = generation
+        val report = withContext(Dispatchers.IO) { DashboardUsage.load(client.dashboard, env.id, env.profile, days) }
+        checkCurrent(epoch)
+        change { it.copy(usage = report) }
     }
 
     fun testConnection(kind: String, row: SettingRow) = action { client ->

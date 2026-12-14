@@ -84,6 +84,8 @@ internal fun SettingsHome(name: String, remote: HermesState, vm: AppViewModel, o
                     "light" -> "浅色"; "dark" -> "深色"; else -> "跟随系统"
                 }) { open("appearance") }
                 DividerLine()
+                Setting(Icons.Outlined.RecordVoiceOver, "语音与朗读") { open("speech") }
+                DividerLine()
                 Setting(Icons.Outlined.Notifications, "消息通知") { open("notifications") }
                 DividerLine()
                 Setting(Icons.Outlined.BatterySaver, "后台服务与优化", remote.local.summary) { open("background") }

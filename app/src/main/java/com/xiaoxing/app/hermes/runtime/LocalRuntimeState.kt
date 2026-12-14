@@ -54,9 +54,18 @@ data class LocalRuntimeStatus(
 
     companion object {
         const val MAX_LOG_LINES = 200
-        private val SECRET = Regex("(?i)(api[_-]?(?:server[_-]?)?key|token|secret|password)=[^\\s]+")
+        private val SECRET = Regex(
+            """(?i)(["']?[\w.-]*(?:key|token|secret|password|authorization|credential)[\w.-]*["']?\s*[:=]\s*)('[^']*'|"[^"]*"|bearer[ \t]+[^\s,;&}]+|[^\s,;&}]+)""",
+        )
         private val BEARER = Regex("(?i)bearer[ \t]+[^\\s]+")
-        fun redact(line: String): String = BEARER.replace(SECRET.replace(line) { "${it.groupValues[1]}=***" }, "Bearer ***")
+        fun redact(line: String): String {
+            val fieldsRedacted = SECRET.replace(line) { match ->
+                val value = match.groupValues[2]
+                val quote = value.firstOrNull()?.takeIf { it == '\"' || it == '\'' }
+                match.groupValues[1] + (quote?.toString() ?: "") + "***" + (quote?.toString() ?: "")
+            }
+            return BEARER.replace(fieldsRedacted, "Bearer ***")
+        }
     }
 }
 

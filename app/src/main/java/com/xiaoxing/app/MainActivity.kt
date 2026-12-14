@@ -123,7 +123,7 @@ private fun AppContent(vm: AppViewModel) {
     }
     val target = activity?.notificationTarget
     val inForm = editing != null || detail != null ||
-        route in setOf("account", "service", "jobs", "model", "skills") || route in DashboardSettings.paths
+        route in setOf("account", "service", "jobs", "model", "skills", "speech", "usage") || route in DashboardSettings.paths
     var deferredNoticeFor by remember { mutableStateOf<Uri?>(null) }
     LaunchedEffect(target, inForm) {
         if (target != null && inForm && target != deferredNoticeFor) {
@@ -235,6 +235,10 @@ private fun AppContent(vm: AppViewModel) {
         else -> tab.label
     }
     val home = route.isEmpty() && editing == null && detail == null
+    val speaker = rememberReplySpeaker()
+    DisposableEffect(route, home, tab, ideas, remote.active?.id, remote.active?.profile, remote.sessionId) {
+        onDispose { speaker.stop() }
+    }
     val localChatDraft by vm.localDraft.collectAsStateWithLifecycle()
     val pages = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     fun showChat() {
@@ -284,7 +288,10 @@ private fun AppContent(vm: AppViewModel) {
                             showChat()
                         }
                     }
-                    route == "service" -> HermesConnectionPage(hermes) { route = "model" }
+                    route == "service" -> HermesConnectionPage(hermes, { route = "model" }, { route = "logs" })
+                    route == "speech" -> SpeechSettingsPage(speaker)
+                    route == "usage" -> UsagePage(hermes) { route = "service" }
+                    route == "logs" -> DiagnosticsPanel(hermes) { route = "service" }
                     route == "skills" -> SkillsPage(hermes) { route = "service" }
                     route in setOf("model", "jobs") -> HermesInventoryPage(route, hermes)
                     route in DashboardSettings.paths -> DashboardSettingsPage(route, hermes) { route = "service" }
@@ -292,7 +299,8 @@ private fun AppContent(vm: AppViewModel) {
                     route.isNotEmpty() -> SettingsPage(route, vm, remote, notes, { route = it }, { notice = it })
                     tab == Tab.CHAT && (remote.active != null || ready || notes.isNotEmpty()) -> pages.SaveableStateProvider(tab.name) {
                         val small = compact || ime
-                        ChatPage(remote, hermes, name, notes, small, reply = ::prompt, capture = vm::captureMessage,
+                        ChatPage(remote, hermes, name, notes, small, read = { speaker.read(it) },
+                            reply = ::prompt, capture = vm::captureMessage,
                             openNote = { detail = it }, environment = { homeRoute("service") })
                         ChatHeader(remote, hermes, small, settings = { route = "settings" },
                             search = { pages.removeState("search"); homeRoute("search") },
@@ -322,7 +330,7 @@ private fun AppContent(vm: AppViewModel) {
                 }
             }
             if (home && tab == Tab.CHAT && (remote.active != null || ready || notes.isNotEmpty())) {
-                ChatComposer(remote, hermes, ready && !saving, localChatDraft, { vm.localDraft.value = it },
+                ChatComposer(remote, hermes, speaker, !ideas, ready && !saving, localChatDraft, { vm.localDraft.value = it },
                     save = vm::saveLocalMessage, importText = ::importText, model = { homeRoute("model") })
                 if (!ime) HomeDock(tab, { tabName = it.name }, { ideas = true })
             }
@@ -349,16 +357,29 @@ private fun EmptyCopy(title: String, description: String) {
     Spacer(Modifier.height(12.dp)); Text(title, fontSize = 18.sp, fontWeight = FontWeight.Medium); Caption(description); Spacer(Modifier.height(8.dp))
 }
 @Composable
-private fun DiagnosticsPanel() {
+private fun DiagnosticsPanel(vm: HermesViewModel, openRuntime: () -> Unit) {
     val context = LocalContext.current
     val clipboard = androidx.compose.ui.platform.LocalClipboard.current
     val scope = rememberCoroutineScope()
-    val text by produceState("正在读取诊断日志…", context) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    var refresh by remember { mutableIntStateOf(0) }
+    val text by produceState("正在读取诊断日志…", context, refresh) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { buildDiagnostics(context) }
     }
     Panel {
         Text("诊断日志", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Caption("已脱敏（token/key 不显示）。长按选择复制，或点下方按钮整体复制后发给开发者。")
+        Caption("诊断日志已限制大小并脱敏。分享前请检查内容，避免包含私人信息。")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(text = "刷新日志", onClick = { refresh++ })
+            TextButton(text = "运行环境", onClick = openRuntime)
+            TextButton(text = "运行自检", enabled = state.active?.local == true &&
+                state.local.phase == com.xiaoxing.app.hermes.runtime.LocalPhase.Running &&
+                !state.local.busy && !state.busy, onClick = vm::checkLocalRuntime)
+        }
+        state.active?.takeIf { it.local }?.let {
+            Caption("自检状态 · ${state.local.detail.ifBlank { state.local.summary }}")
+        }
+        state.error?.let { Text(it, color = COUITheme.colorScheme.error) }
         SelectionContainer {
             Text(text, fontSize = 11.sp, lineHeight = 16.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
         }
@@ -389,11 +410,13 @@ private fun buildDiagnostics(context: android.content.Context): String = buildSt
 private fun logcatTail(lines: Int = 300): String = try {
     val process = ProcessBuilder("logcat", "-d", "-t", lines.toString(), "--pid=${android.os.Process.myPid()}")
         .redirectErrorStream(true).start()
-    val text = process.inputStream.bufferedReader().readText()
-    process.waitFor()
-    com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus.redact(text).ifBlank { "（无）" }
+    val text = process.inputStream.use { com.xiaoxing.app.hermes.runtime.DiagnosticLog.readTail(it) }
+    if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+        process.destroyForcibly()
+        "读取超时"
+    } else com.xiaoxing.app.hermes.runtime.LocalRuntimeStatus.redact(text).ifBlank { "（无）" }
 } catch (e: Exception) {
-    "读取失败：${e.message}"
+    "无法读取本机应用日志"
 }
 @Composable
 private fun Field(value: String, change: (String) -> Unit, label: String, modifier: Modifier = Modifier) {
@@ -603,7 +626,7 @@ private fun routeTitle(route: String): String = when(route) {
     "tools" -> "聊天平台"; "appearance" -> "外观"; "background" -> "后台优化"
     "shares" -> "分享链接管理"; "about" -> "关于小星"; "support" -> "联系支持"
     "search" -> "搜索"; "service" -> "运行环境"; "jobs" -> "Hermes 定时任务"; "logs" -> "诊断日志"
-    "notifications" -> "消息通知"; else -> "设置"
+    "speech" -> "语音与朗读"; "notifications" -> "消息通知"; else -> "设置"
 }
 
 @Composable
@@ -646,7 +669,6 @@ private fun SettingsPage(route: String, vm: AppViewModel, remote: HermesState, n
                 listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (value, label) -> item { SwitchPreference(title = label, checked = mode == value, onCheckedChange = { vm.setTheme(value) }) } }
             } } }
             "subscription" -> item { Panel { EmptyCopy("没有账号计费接口", "Hermes 服务连接不代表订阅或额度服务。当前不提供虚构用量或重置操作。"); TextButton(text = "运行环境", onClick = { open("service") }) } }
-            "logs" -> item { DiagnosticsPanel() }
             "notifications" -> item { Panel { NotificationSettings() } }
             "background" -> item { Panel {
                 Text("本机网关 · ${remote.local.summary}", fontSize = 20.sp, fontWeight = FontWeight.Bold)

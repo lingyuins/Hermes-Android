@@ -34,7 +34,7 @@ import io.github.suqi8.coui.kmp.theme.COUITheme
 import java.security.SecureRandom
 
 @Composable
-fun HermesConnectionPage(vm: HermesViewModel, openModels: () -> Unit) {
+fun HermesConnectionPage(vm: HermesViewModel, openModels: () -> Unit, openDiagnostics: () -> Unit = {}) {
     val state by vm.state.collectAsStateWithLifecycle()
     var editing by rememberSaveable { mutableStateOf(false) }
     var editId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -92,6 +92,7 @@ fun HermesConnectionPage(vm: HermesViewModel, openModels: () -> Unit) {
         if(state.active != null) item { RemotePanel {
             TextButton(text = "测试连接与认证", enabled = !state.busy, onClick = vm::connect)
             TextButton(text = "断开并使用本地笔记", enabled = !state.busy, onClick = { vm.select(null) })
+            TextButton(text = "查看诊断日志与自检", onClick = openDiagnostics)
             Text("支持：${state.features.sorted().joinToString("、").ifEmpty { "尚未检测" }}", fontSize = 13.sp)
         } }
         if (state.active?.protocol == ConnectionProtocol.DASHBOARD) item { RemotePanel {
